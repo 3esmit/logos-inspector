@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use common::block::{Block, HashableBlockData};
+use crate::lez::VerifiedBlock;
 use serde::{Deserialize, Serialize};
 
 use crate::modules::logos_core::{
@@ -220,16 +220,16 @@ async fn attest_legacy_sequencer_target(
         l2_signature,
         ..
     } = basis.as_ref();
-    if anchor_block.header.block_id != *l2_block_id
-        || anchor_block.header.hash.to_string() != *l2_header_hash
-        || anchor_block.header.signature.to_string() != *l2_signature
+    if anchor_block.block_id != *l2_block_id
+        || anchor_block.hash.to_string() != *l2_header_hash
+        || anchor_block.signature.as_deref().unwrap_or_default() != *l2_signature
     {
         return Err(ChannelSourceProbeFailure::protocol(
             "Sequencer legacy anchor does not match its finalized L1 evidence basis",
         ));
     }
     let candidate_bytes = transport
-        .sequencer_block_bytes(target, anchor_block.header.block_id)
+        .sequencer_block_bytes(target, anchor_block.block_id)
         .await?
         .ok_or_else(|| {
             ChannelSourceProbeFailure::incomplete(
@@ -238,10 +238,11 @@ async fn attest_legacy_sequencer_target(
         })?;
     let candidate_block = decode_verified_legacy_block(&candidate_bytes)?;
 
-    if HashableBlockData::from(anchor_block.clone())
-        != HashableBlockData::from(candidate_block.clone())
-        || anchor_block.header.hash != candidate_block.header.hash
-        || anchor_block.header.signature != candidate_block.header.signature
+    // Both decoders verify the complete content hash, which excludes only
+    // mutable Bedrock status. Signed legacy headers also bind the signature.
+    if anchor_block.block_id != candidate_block.block_id
+        || anchor_block.hash != candidate_block.hash
+        || anchor_block.signature != candidate_block.signature
     {
         return Err(ChannelSourceProbeFailure::protocol(
             "Sequencer block does not match the finalized L1 anchor",
@@ -259,7 +260,7 @@ async fn attest_legacy_sequencer_target(
     })
 }
 
-fn decode_verified_legacy_block(bytes: &[u8]) -> Result<Block, ChannelSourceProbeFailure> {
+fn decode_verified_legacy_block(bytes: &[u8]) -> Result<VerifiedBlock, ChannelSourceProbeFailure> {
     crate::lez::decode_sequencer_block_bytes(bytes).map_err(|_| {
         ChannelSourceProbeFailure::protocol(
             "Sequencer evidence block layout or content hash is invalid",
@@ -618,9 +619,9 @@ async fn validate_persisted_legacy_proof(
             )
         })?;
     let candidate = decode_verified_legacy_block(&candidate_bytes)?;
-    if candidate.header.block_id != legacy_proof.l2_block_id
-        || candidate.header.hash.to_string() != legacy_proof.l2_header_hash
-        || candidate.header.signature.to_string() != legacy_proof.l2_signature
+    if candidate.block_id != legacy_proof.l2_block_id
+        || candidate.hash.to_string() != legacy_proof.l2_header_hash
+        || candidate.signature.as_deref().unwrap_or_default() != legacy_proof.l2_signature
     {
         return Err(ChannelSourceProbeFailure::protocol(
             "Sequencer block does not match its persisted finalized L1 evidence",

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use anyhow::{Context as _, Result};
-use lee::{AccountId, ProgramDeploymentTransaction, program::Program};
+use lee::{AccountId, program::Program};
 use lee_core::program::ProgramId;
 use serde::{Deserialize, Serialize};
 
@@ -16,27 +16,29 @@ pub struct ProgramIdEntry {
 pub struct ProgramFileInfo {
     pub path: String,
     pub bytecode_len: usize,
+    pub segment_count: usize,
     pub program_id_hex: String,
     pub program_id_base58: String,
-    pub deployment_tx_hash: String,
+    /// LEZ v0.4 deployments are loader calls. The image alone cannot identify the transaction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_tx_hash: Option<String>,
 }
 
 pub fn program_file_info(path: impl AsRef<Path>) -> Result<ProgramFileInfo> {
     let path = path.as_ref();
     let bytecode = fs::read(path)
         .with_context(|| format!("failed to read program bytecode at {}", path.display()))?;
-    let tx = ProgramDeploymentTransaction::new(lee::program_deployment_transaction::Message::new(
-        bytecode.clone(),
-    ));
-    let program = Program::new(bytecode.clone().into())
+    let bytecode_len = bytecode.len();
+    let program = Program::new(bytecode.into())
         .map_err(|err| anyhow::anyhow!("failed to parse program bytecode: {err:?}"))?;
     let program_id = program.id();
     Ok(ProgramFileInfo {
         path: path.display().to_string(),
-        bytecode_len: bytecode.len(),
+        bytecode_len,
+        segment_count: program_loader_core::segment_count(&program.user_elf()?),
         program_id_hex: program_id_hex(program_id),
         program_id_base58: program_id_base58(program_id),
-        deployment_tx_hash: hex::encode(tx.hash()),
+        deployment_tx_hash: None,
     })
 }
 
@@ -84,8 +86,8 @@ fn program_entry(label: String, program_id: ProgramId) -> ProgramIdEntry {
 
 fn program_id_bytes(program_id: ProgramId) -> [u8; 32] {
     let mut bytes = [0_u8; 32];
-    for (chunk, word) in bytes.chunks_exact_mut(4).zip(program_id.iter()) {
-        chunk.copy_from_slice(&word.to_le_bytes());
+    for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(program_id) {
+        *chunk = word.to_le_bytes();
     }
     bytes
 }

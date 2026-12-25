@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 
 use super::transactions::{
@@ -65,13 +65,36 @@ pub(crate) fn summarize_indexer_block(value: &Value) -> IndexerBlockReport {
 }
 
 pub(crate) fn verified_indexer_block_report(value: &Value) -> anyhow::Result<IndexerBlockReport> {
-    let indexed = serde_json::from_value::<indexer_service_protocol::Block>(value.clone())
-        .map_err(|_| crate::lez::evidence_protocol_error("Indexer block has invalid layout"))?;
-    let block: common::block::Block = indexed
-        .try_into()
-        .map_err(|_| crate::lez::evidence_protocol_error("Indexer block conversion failed"))?;
-    crate::lez::block::verify_block_content_hash(&block)?;
-    let verified = crate::lez::summarize_block(&block);
+    let verified = if value.pointer("/header/signature").is_some() {
+        let block = crate::lez::legacy::indexer::block(value)?;
+        if block.recompute_hash()? != block.header.hash {
+            return Err(crate::lez::evidence_protocol_error(
+                "LEZ block content hash does not match its header",
+            ));
+        }
+        block.summary()?
+    } else {
+        if value
+            .pointer("/body/transactions")
+            .and_then(Value::as_array)
+            .is_some_and(|transactions| {
+                transactions
+                    .iter()
+                    .any(super::transactions::is_legacy_rpc_transaction)
+            })
+        {
+            return Err(crate::lez::evidence_protocol_error(
+                "Legacy indexer block is missing its signature",
+            ));
+        }
+        let indexed = indexer_service_protocol::Block::deserialize(value)
+            .map_err(|_| crate::lez::evidence_protocol_error("Indexer block has invalid layout"))?;
+        let block: common::block::Block = indexed
+            .try_into()
+            .map_err(|_| crate::lez::evidence_protocol_error("Indexer block conversion failed"))?;
+        crate::lez::block::verify_block_content_hash(&block)?;
+        crate::lez::summarize_block(&block)
+    };
     let mut report = summarize_indexer_block(value);
     if report.transactions.len() != verified.transactions.len()
         || report
@@ -134,7 +157,14 @@ pub(crate) fn validated_indexer_module_block_report(
         .get("transactions")
         .and_then(Value::as_array)
         .ok_or_else(compact_block_error)?;
-    if !signature_is_valid {
+    // Unsigned compact blocks began with actor calls and private actions.
+    // Missing signatures cannot be excused for old image-based transactions.
+    let has_legacy_transaction = transactions.iter().any(|transaction| {
+        transaction.get("program_id").is_some()
+            || transaction.get("new_commitments_count").is_some()
+            || transaction.get("type").and_then(Value::as_str) == Some("ProgramDeployment")
+    });
+    if (has_legacy_transaction || value.get("signature").is_some()) && !signature_is_valid {
         return Err(compact_block_error());
     }
     let transaction_summaries = transactions
@@ -439,6 +469,197 @@ mod tests {
     }
 
     #[test]
+    fn signed_v02_indexer_block_matches_sequencer_block_1234() -> anyhow::Result<()> {
+        use crate::lez::indexer::verified_indexer_transaction_summary;
+        use serde_json::json;
+
+        // Same public clock update as TESTNET_LEGACY_BLOCK_1234 in block.rs.
+        let hash = "5f4d3a4adaf4caf3efa37e954c68223bbf2a6735bd4ca6a8bc749140496afdab";
+        let raw = json!({
+            "header": {
+                "block_id": 1234,
+                "prev_block_hash": "e006bff9ed3d953fc4ef6a7a04fd4dbc57409dcdf7baeaad58098db4dd51c768",
+                "hash": "f647f83d1df91857e10b73f26edab656c41ba2795e0b8616a10f5162d0f3ed64",
+                "timestamp": 1782306012015_u64,
+                "signature": "c6b7bef6116f4b0778a72133760547ce74ff1f1e64e572fa453f8e4dbc6234d4a62689b3f36ff0642f2832e9f4ec1c1e0e7385e8555329fa4ed1a7cc5d8e9806"
+            },
+            "body": {"transactions": [{"Public": {
+                "hash": hash,
+                "message": {
+                    "program_id": "GDxnPuquBsqrGeAw3SZrujjxrrihhyCJ8jVyynQ42Qh3",
+                    "account_ids": [
+                        "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWNU",
+                        "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWSs",
+                        "4BdcjoXkq786TMWcBGGHqcxeLYMZmn17rL4eM9ZyRWkX"
+                    ],
+                    "nonces": [], "instruction_data": [4189551471_u32, 414]
+                },
+                "witness_set": {"signatures_and_public_keys": [], "proof": null}
+            }}]},
+            "bedrock_status": "Finalized"
+        });
+        let report = verified_indexer_block_report(&raw)?;
+        anyhow::ensure!(report.block_id == Some(1234));
+        let tx = report
+            .transactions
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("missing clock update"))?;
+        let summary = verified_indexer_transaction_summary(&tx.raw, hash)?;
+        anyhow::ensure!(
+            summary.program_id_hex.as_deref()
+                == Some("e23158e6e7b4aeeee8d3036eafd7c759e51d8a094d827b925710ba21deff8f46")
+        );
+        anyhow::ensure!(summary.instruction_data == vec![4189551471, 414]);
+        anyhow::ensure!(summary.instruction_data == tx.instruction_data);
+        anyhow::ensure!(summary.message_bytes.is_none() && summary.program_account_id.is_none());
+        anyhow::ensure!(verified_indexer_transaction_summary(&tx.raw, &"00".repeat(32)).is_err());
+
+        for (pointer, replacement) in [
+            ("/header/signature", json!(null)),
+            ("/header/timestamp", json!(0)),
+            ("/body/transactions/0/Public/hash", json!("00".repeat(32))),
+            (
+                "/body/transactions/0/Public/message/instruction_data/0",
+                json!(0),
+            ),
+            (
+                "/body/transactions/0/Public/witness_set/proof",
+                json!("AQID"),
+            ),
+        ] {
+            let mut tampered = raw.clone();
+            *tampered
+                .pointer_mut(pointer)
+                .ok_or_else(|| anyhow::anyhow!("fixture missing {pointer}"))? = replacement;
+            anyhow::ensure!(
+                verified_indexer_block_report(&tampered).is_err(),
+                "accepted invalid block field {pointer}"
+            );
+        }
+        for (pointer, key, extra) in [
+            ("/body", "receipts", json!([])),
+            ("/body/transactions/0/Public/message", "root", json!({})),
+        ] {
+            let mut mixed = raw.clone();
+            let object = mixed
+                .pointer_mut(pointer)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| anyhow::anyhow!("fixture missing {pointer}"))?;
+            object.insert(key.to_owned(), extra);
+            anyhow::ensure!(
+                verified_indexer_block_report(&mixed).is_err(),
+                "accepted unexpected field {pointer}/{key}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verifies_sdk_indexer_block_against_receipts_and_transaction_hashes() -> anyhow::Result<()> {
+        let transaction = crate::lez::test_public_transaction();
+        let expected = crate::lez::summarize_transaction(&transaction);
+        let block = common::block::HashableBlockData {
+            block_id: 19,
+            prev_block_hash: common::HashType([7; 32]),
+            timestamp: 33,
+            transactions: vec![transaction],
+            receipts: vec![common::block::TransactionReceipt::EXEMPT],
+        }
+        .into_pending_block();
+        let raw = serde_json::to_value(indexer_service_protocol::Block::from(block))?;
+        let report = verified_indexer_block_report(&raw)?;
+        anyhow::ensure!(report.block_id == Some(19));
+        anyhow::ensure!(
+            report
+                .transactions
+                .first()
+                .map(crate::lez::TransactionSummary::from)
+                == Some(expected)
+        );
+        for (pointer, replacement) in [
+            ("/body/receipts/0/success", serde_json::json!(false)),
+            (
+                "/body/transactions/0/Public/hash",
+                serde_json::json!("00".repeat(32)),
+            ),
+            (
+                "/body/transactions/0/Public/message/root/message/0",
+                serde_json::json!(9),
+            ),
+        ] {
+            let mut tampered = raw.clone();
+            let field = tampered
+                .pointer_mut(pointer)
+                .ok_or_else(|| anyhow::anyhow!("fixture missing {pointer}"))?;
+            *field = replacement;
+            anyhow::ensure!(
+                verified_indexer_block_report(&tampered).is_err(),
+                "accepted invalid block field {pointer}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_unsigned_compact_blocks_with_actor_calls_and_private_actions() -> anyhow::Result<()> {
+        let program = lee::AccountId::new([2; 32]).to_string();
+        let account = lee::AccountId::new([1; 32]).to_string();
+        let raw = serde_json::json!({
+            "block_id": "20", "timestamp": "33", "bedrock_status": "Safe",
+            "hash": "ab".repeat(32), "prev_block_hash": "cd".repeat(32),
+            "transactions": [{
+                "type": "Public", "hash": "ef".repeat(32),
+                "program_account_id": program,
+                "accounts": [{"account_id": account, "program_account_id": program, "nonce":u128::MAX}],
+                "instruction_data": "010203", "signature_count": 1,
+                "fee": {"payer": account, "gas_limit":"127", "tip":"0", "max_fee":u128::MAX.to_string()}
+            }, {
+                "type":"PrivacyPreserving", "hash":"12".repeat(32), "accounts":[],
+                "private_actions_count":1, "validity_window_start":"0", "validity_window_end":"42",
+                "signature_count":0, "proof_size":128
+            }]
+        });
+        let report = validated_indexer_module_block_for_id(&raw, 20)?;
+        anyhow::ensure!(report.tx_count == 2);
+        let public = report
+            .transactions
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("no actor call"))?;
+        anyhow::ensure!(public.program_account_id.as_ref() == Some(&program));
+        anyhow::ensure!(public.nonces == vec![u128::MAX.to_string()]);
+        anyhow::ensure!(public.message_bytes.as_deref() == Some([1, 2, 3].as_slice()));
+        anyhow::ensure!(public.program_id_hex.is_none() && public.instruction_data.is_empty());
+        anyhow::ensure!(verified_indexer_block_report(&raw).is_err());
+        for (pointer, replacement) in [
+            (
+                "/transactions/0/program_account_id",
+                serde_json::json!("invalid"),
+            ),
+            (
+                "/transactions/0/accounts/0/program_account_id",
+                serde_json::json!("invalid"),
+            ),
+            ("/transactions/0/instruction_data", serde_json::json!("a")),
+            ("/transactions/0/fee/max_fee", serde_json::json!("-1")),
+            (
+                "/transactions/1/private_actions_count",
+                serde_json::json!(-1),
+            ),
+        ] {
+            let mut malformed = raw.clone();
+            let field = malformed
+                .pointer_mut(pointer)
+                .ok_or_else(|| anyhow::anyhow!("fixture missing {pointer}"))?;
+            *field = replacement;
+            anyhow::ensure!(
+                validated_indexer_module_block_report(&malformed).is_err(),
+                "accepted invalid block field {pointer}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn validates_official_module_compact_block_contract() -> anyhow::Result<()> {
         let raw = serde_json::json!({
             "bedrock_status": "Finalized",
@@ -491,6 +712,11 @@ mod tests {
             }]
         });
         anyhow::ensure!(validated_indexer_module_block_report(&valid).is_ok());
+        let mut unsigned = valid.clone();
+        if let Some(object) = unsigned.as_object_mut() {
+            object.remove("signature");
+        }
+        anyhow::ensure!(validated_indexer_module_block_report(&unsigned).is_err());
 
         for (pointer, replacement) in [
             ("/signature", serde_json::json!("00")),

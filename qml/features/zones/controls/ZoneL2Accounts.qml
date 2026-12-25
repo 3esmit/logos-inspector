@@ -341,7 +341,7 @@ ColumnLayout {
             ? root.zoneState.l2AccountActivityRows : []
         return rows.map(function (row) {
             const transactionId = String(row && row.transaction_id || "")
-            const programId = String(row && row.program_id_hex || "")
+            const programId = String(row && (row.program_account_id || row.program_id_hex) || "")
             return {
                 cells: [
                     { text: Presentation.numberText(row && row.index), width: 70 },

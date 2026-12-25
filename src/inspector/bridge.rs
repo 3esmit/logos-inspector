@@ -480,7 +480,7 @@ mod tests {
             call.transport() == crate::modules::logos_core::ModuleTransportKind::LogoscoreCli
                 && call.module() == "storage_module"
                 && call.method() == "fetch"
-                && call.args() == [json!("cid-cli")]
+                && call.args() == [json!("cid-cli"), json!(false), json!(false)]
         );
         Ok(())
     }

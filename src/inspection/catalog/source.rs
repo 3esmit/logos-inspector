@@ -399,29 +399,112 @@ impl LogoscoreCatalogL1Source {
         &self,
         request: CatalogL1RangeRequest,
     ) -> CatalogL1SourceResult<CatalogL1RangePage> {
-        let from_slot = i32::try_from(request.slot_from()).map_err(|_| {
-            CatalogL1SourceError::InvalidRequest(
-                "range start exceeds the LogosCore CLI signed integer limit".to_owned(),
-            )
-        })?;
-        let to_slot = i32::try_from(request.slot_to()).map_err(|_| {
-            CatalogL1SourceError::InvalidRequest(
-                "target LIB slot exceeds the LogosCore CLI signed integer limit".to_owned(),
-            )
-        })?;
-        let blocks_limit = i32::try_from(request.blocks_limit().get()).map_err(|_| {
-            CatalogL1SourceError::InvalidRequest(
-                "range block limit exceeds the LogosCore CLI signed integer limit".to_owned(),
-            )
-        })?;
+        let snapshot = self.fetch_chain_status().await?.snapshot;
+        if snapshot.lib.slot < request.slot_to()
+            || (snapshot.lib.slot == request.slot_to() && snapshot.lib != *request.target_lib())
+        {
+            return Err(invalid_response(
+                "module LIB does not cover the fixed target LIB",
+            ));
+        }
         let value = self
-            .call(
-                "get_finalized_blocks_range",
-                vec![json!(from_slot), json!(to_slot), json!(blocks_limit)],
-                self.limits.range_response_bytes,
+            .immutable_block_events(
+                request.slot_from(),
+                request.slot_to(),
+                request.blocks_limit().get(),
+                &snapshot,
             )
             .await?;
         parse_catalog_l1_range_array(value, request, self.limits)
+    }
+
+    /// Blockchain 0.5's get_blocks calls get_immutable_blocks in the node.
+    /// Its bounds are inclusive, the response is ascending and never goes
+    /// above the node's LIB. Unlike the HTTP stream it has no block count
+    /// limit or snapshot envelope. Pin the observed LIB before scanning and
+    /// request bounded slot windows, including across gaps in the chain.
+    pub(crate) async fn immutable_block_events(
+        &self,
+        mut from: u64,
+        to: u64,
+        limit: usize,
+        snapshot: &CatalogL1ChainSnapshot,
+    ) -> CatalogL1SourceResult<Value> {
+        const WINDOW_SLOTS: u64 = 100;
+        let deadline = Instant::now() + CATALOG_L1_REQUEST_TIMEOUT;
+        let to = to.min(snapshot.lib.slot);
+        let mut events = Vec::new();
+        let mut budget = self.limits.range_response_bytes;
+        while from <= to && events.len() < limit {
+            let end = from.saturating_add(WINDOW_SLOTS - 1).min(to);
+            let response = tokio::time::timeout_at(
+                deadline,
+                self.call(
+                    "get_blocks",
+                    vec![json!(from), json!(end)],
+                    self.limits.range_response_bytes,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                CatalogL1SourceError::Unavailable(
+                    "immutable block range deadline exceeded".to_owned(),
+                )
+            })??;
+            let Value::Array(blocks) = response else {
+                return Err(invalid_response("get_blocks did not return an array"));
+            };
+            let mut previous = None;
+            for mut block in blocks {
+                restore_block_header_id(&mut block)?;
+                let header = block
+                    .get("header")
+                    .ok_or_else(|| invalid_response("get_blocks returned no header"))?;
+                let slot = required_object_u64(header, &["slot"], "immutable block slot")?;
+                let id = required_object_hex_id(header, &["id"], "immutable block id")?;
+                if !(from..=end).contains(&slot) || previous.is_some_and(|prior| prior >= slot) {
+                    return Err(invalid_response(
+                        "get_blocks returned unordered or out-of-range slots",
+                    ));
+                }
+                if slot == snapshot.lib.slot && id != snapshot.lib.block_id {
+                    return Err(invalid_response("get_blocks returned a conflicting LIB id"));
+                }
+                if ["/status", "/bedrock_status", "/_chain/status"]
+                    .iter()
+                    .any(|path| {
+                        block
+                            .pointer(path)
+                            .is_some_and(|status| status != "finalized")
+                    })
+                {
+                    return Err(invalid_response(
+                        "get_blocks returned a non-finalized block",
+                    ));
+                }
+                previous = Some(slot);
+                if events.len() < limit {
+                    let event = json!({
+                        "block": block,
+                        "tip": snapshot.tip.block_id,
+                        "tip_slot": snapshot.tip.slot,
+                        "lib": snapshot.lib.block_id,
+                        "lib_slot": snapshot.lib.slot,
+                    });
+                    let bytes =
+                        serde_json::to_vec(&event).map_err(|e| invalid_response(e.to_string()))?;
+                    budget = budget.checked_sub(bytes.len()).ok_or_else(|| {
+                        invalid_response("immutable block range exceeded the response size limit")
+                    })?;
+                    events.push(event);
+                }
+            }
+            if end == to {
+                break;
+            }
+            from = end + 1;
+        }
+        Ok(Value::Array(events))
     }
 
     async fn fetch_block(&self, block_id: String) -> CatalogL1SourceResult<Option<CatalogL1Block>> {
@@ -744,7 +827,35 @@ fn parse_wire_event(
     Ok(CatalogL1BlockEvent { block, snapshot })
 }
 
-fn parse_block(value: Value, label: &str) -> CatalogL1SourceResult<CatalogL1Block> {
+/// The module serializes the SDK header directly, without its computed id.
+/// Historical, already enriched wire shapes carry their own header id.
+pub(crate) fn restore_block_header_id(block: &mut Value) -> CatalogL1SourceResult<()> {
+    let Some(header) = block.get_mut("header") else {
+        return Ok(());
+    };
+    if header.get("body_root").is_none() {
+        return Ok(());
+    }
+    let parsed: lb_core::header::Header = serde_json::from_value(header.clone())
+        .map_err(|error| invalid_response(format!("invalid Blockchain header: {error}")))?;
+    let id = hex::encode(parsed.id().as_ref());
+    if let Some(supplied) = header.get("id") {
+        if required_hex_id(supplied, "block header id")? != id {
+            return Err(invalid_response(
+                "block header id conflicts with its SDK encoding",
+            ));
+        }
+    } else {
+        header
+            .as_object_mut()
+            .ok_or_else(|| invalid_response("missing header object"))?
+            .insert("id".to_owned(), json!(id));
+    }
+    Ok(())
+}
+
+fn parse_block(mut value: Value, label: &str) -> CatalogL1SourceResult<CatalogL1Block> {
+    restore_block_header_id(&mut value)?;
     let object = value
         .as_object()
         .ok_or_else(|| invalid_response(format!("{label} block is not an object")))?;
@@ -819,13 +930,42 @@ fn parse_chain_status(value: &Value) -> CatalogL1SourceResult<CatalogL1ChainStat
 
 fn parse_time_status(value: &Value) -> CatalogL1SourceResult<CatalogL1TimeStatus> {
     let current_epoch = required_object_u64(value, &["current_epoch"], "current epoch")?;
+    let genesis_time_unix_ms = if value.get("genesis_time_unix_ms").is_some() {
+        required_object_i64(value, &["genesis_time_unix_ms"], "genesis time")?
+    } else {
+        let genesis = value
+            .get("genesis_time")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_response("genesis time is missing"))?;
+        let timestamp = humantime::parse_rfc3339(genesis)
+            .map_err(|error| invalid_response(format!("invalid genesis time: {error}")))?;
+        let elapsed = timestamp
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| invalid_response("genesis time precedes the Unix epoch"))?;
+        i64::try_from(elapsed.as_millis()).map_err(|_| invalid_response("genesis time overflow"))?
+    };
+    let timing = if let Some(eras) = value.get("era_timings") {
+        let eras = eras
+            .as_object()
+            .ok_or_else(|| invalid_response("era timings must be an object"))?;
+        let mut active = None;
+        for (epoch, timing) in eras {
+            let first = epoch
+                .parse::<u32>()
+                .map_err(|_| invalid_response("invalid era epoch"))?;
+            if u64::from(first) <= current_epoch && active.is_none_or(|(prior, _)| prior < first) {
+                active = Some((first, timing));
+            }
+        }
+        active
+            .ok_or_else(|| invalid_response("no active era for current epoch"))?
+            .1
+    } else {
+        value
+    };
     Ok(CatalogL1TimeStatus {
-        genesis_time_unix_ms: required_object_i64(
-            value,
-            &["genesis_time_unix_ms"],
-            "genesis time",
-        )?,
-        slot_duration_ms: required_object_u64(value, &["slot_duration_ms"], "slot duration")?,
+        genesis_time_unix_ms,
+        slot_duration_ms: required_object_u64(timing, &["slot_duration_ms"], "slot duration")?,
         current_slot: required_object_u64(value, &["current_slot"], "current slot")?,
         current_epoch: u32::try_from(current_epoch)
             .map_err(|_| invalid_response("current epoch exceeds u32 range"))?,
@@ -953,7 +1093,7 @@ mod tests {
         thread,
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Context as _, Result, bail, ensure};
     use serde_json::json;
     use tokio::runtime::Runtime;
 
@@ -973,6 +1113,7 @@ mod tests {
     struct CatalogCliRecordingTransport {
         kind: ModuleTransportKind,
         calls: Mutex<Vec<RecordedCliCall>>,
+        immutable_blocks: Option<Vec<Value>>,
     }
 
     impl Default for CatalogCliRecordingTransport {
@@ -980,6 +1121,7 @@ mod tests {
             Self {
                 kind: ModuleTransportKind::LogoscoreCli,
                 calls: Mutex::new(Vec::new()),
+                immutable_blocks: None,
             }
         }
     }
@@ -1014,9 +1156,35 @@ mod tests {
                     "current_slot": 30,
                     "current_epoch": 2
                 }),
-                "get_finalized_blocks_range" => json!([serde_json::from_slice::<Value>(
-                    &event_line(10, 'a', '0', 30, 'f', 20, 'd')?
-                )?]),
+                "get_blocks" if self.immutable_blocks.is_some() => {
+                    let from = call
+                        .args()
+                        .first()
+                        .and_then(Value::as_u64)
+                        .context("no range start")?;
+                    let to = call
+                        .args()
+                        .get(1)
+                        .and_then(Value::as_u64)
+                        .context("no range end")?;
+                    Value::Array(
+                        self.immutable_blocks
+                            .iter()
+                            .flatten()
+                            .filter(|block| {
+                                block
+                                    .pointer("/header/slot")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|slot| (from..=to).contains(&slot))
+                            })
+                            .cloned()
+                            .collect(),
+                    )
+                }
+                "get_blocks" => json!([{
+                    "header": {"id": id('a'), "parent_block": id('0'), "slot": 10},
+                    "transactions": []
+                }]),
                 "get_block" => json!({
                     "header": {
                         "id": call
@@ -1195,26 +1363,25 @@ mod tests {
             != [
                 "get_cryptarchia_info",
                 "get_time_info",
-                "get_finalized_blocks_range",
+                "get_cryptarchia_info",
+                "get_blocks",
                 "get_block",
             ]
         {
             bail!("CLI Catalog used an unexpected method sequence: {methods:?}");
         }
-        if calls.iter().any(|call| call.module != BLOCKCHAIN_MODULE)
-            || calls.iter().any(|call| call.method == "get_blocks")
-        {
+        if calls.iter().any(|call| call.module != BLOCKCHAIN_MODULE) {
             bail!("CLI Catalog bypassed the typed blockchain module contract: {calls:?}");
         }
-        if calls.get(2).is_none_or(|call| {
-            call.args != json!([10, 20, 2]).as_array().cloned().unwrap_or_default()
+        if calls.get(3).is_none_or(|call| {
+            call.args != vec![json!(10), json!(20)]
                 || call.output_limit != CATALOG_RANGE_RESPONSE_MAX_BYTES
         }) {
             bail!(
                 "CLI Catalog range call did not preserve typed arguments or 64 MiB cap: {calls:?}"
             );
         }
-        if calls.get(3).is_none_or(|call| {
+        if calls.get(4).is_none_or(|call| {
             call.args != vec![json!(id('a'))]
                 || call.output_limit != CATALOG_BLOCK_RESPONSE_MAX_BYTES
         }) {
@@ -1248,24 +1415,122 @@ mod tests {
     }
 
     #[test]
-    fn cli_source_rejects_range_slots_outside_signed_module_contract() -> Result<()> {
-        let transport = Arc::new(CatalogCliRecordingTransport::default());
+    fn cli_source_rejects_stale_or_conflicting_lib_before_range_dispatch() -> Result<()> {
+        let runtime = Runtime::new()?;
+        for target in [block_reference(21, 'd'), block_reference(20, 'e')] {
+            let transport = Arc::new(CatalogCliRecordingTransport::default());
+            let source = LogoscoreCatalogL1Source::new(transport.clone())?;
+            let request = CatalogL1RangeRequest::new(0, target, 1)?;
+            let error = runtime
+                .block_on(source.finalized_range(request))
+                .err()
+                .context("conflicting LIB was accepted")?;
+            ensure!(
+                error.to_string().contains("fixed target LIB"),
+                "unexpected LIB error: {error}"
+            );
+            let calls = transport.calls()?;
+            ensure!(
+                calls
+                    .iter()
+                    .all(|call| call.method == "get_cryptarchia_info"),
+                "dispatched range calls despite a conflicting LIB: {calls:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn module_immutable_range_scans_sparse_slots_and_limits_ascending_blocks() -> Result<()> {
+        let block = |slot| json!({"header":{"slot":slot, "id":id('a'), "parent_block":id('b')}, "transactions":[]});
+        let transport = Arc::new(CatalogCliRecordingTransport {
+            immutable_blocks: Some(vec![block(212), block(225), block(235)]),
+            ..Default::default()
+        });
         let source = LogoscoreCatalogL1Source::new(transport.clone())?;
-        let request = CatalogL1RangeRequest::new(
-            0,
-            block_reference(u64::try_from(i32::MAX)?.saturating_add(1), 'd'),
-            1,
-        )?;
-        let error = Runtime::new()?
-            .block_on(source.finalized_range(request))
-            .err()
-            .context("out-of-range CLI slot should fail before dispatch")?;
-        if !error.to_string().contains("target LIB slot exceeds") {
-            bail!("unexpected signed-range error: {error}");
+        let snapshot = CatalogL1ChainSnapshot {
+            tip: block_reference(500, 'c'),
+            lib: block_reference(450, 'd'),
+        };
+        let events = source.immutable_block_events(1, 500, 2, &snapshot).await?;
+        ensure!(events.as_array().map(Vec::len) == Some(2));
+        ensure!(events.pointer("/0/block/header/slot") == Some(&json!(212)));
+        ensure!(events.pointer("/1/block/header/slot") == Some(&json!(225)));
+        ensure!(transport.calls()?.len() == 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn module_immutable_range_rejects_pending_unordered_and_conflicting_blocks() -> Result<()>
+    {
+        let block = |slot| json!({"header":{"slot":slot, "id":id('a'), "parent_block":id('b')}, "transactions":[]});
+        let mut pending = block(11);
+        pending
+            .as_object_mut()
+            .context("expected a block object")?
+            .insert("_chain".to_owned(), json!({"status":"pending"}));
+        for (case, blocks) in [
+            ("pending", vec![pending]),
+            ("unordered", vec![block(11), block(10)]),
+            ("conflicting", vec![block(20)]),
+        ] {
+            let transport = Arc::new(CatalogCliRecordingTransport {
+                immutable_blocks: Some(blocks),
+                ..Default::default()
+            });
+            let source = LogoscoreCatalogL1Source::new(transport)?;
+            let request = CatalogL1RangeRequest::new(0, block_reference(20, 'd'), 10)?;
+            ensure!(
+                source.finalized_range(request).await.is_err(),
+                "accepted {case} blocks"
+            );
         }
-        if !transport.calls()?.is_empty() {
-            bail!("CLI range dispatched despite signed argument rejection");
-        }
+        Ok(())
+    }
+
+    #[test]
+    fn module_restores_sdk_header_identity_and_rejects_mismatch() -> Result<()> {
+        let header = lb_core::header::Header::new(
+            [1; 32].into(),
+            [2; 32].into(),
+            17_u64.into(),
+            lb_core::proofs::leader_proof::Groth16LeaderProof::genesis(),
+        );
+        let mut block = json!({"header": header, "transactions":[]});
+        let parsed = parse_block(block.clone(), "official module")?;
+        ensure!(parsed.checkpoint.block_id == hex::encode(header.id().as_ref()));
+        block
+            .get_mut("header")
+            .and_then(Value::as_object_mut)
+            .context("expected a header object")?
+            .insert("id".to_owned(), json!(id('f')));
+        ensure!(
+            parse_block(block, "conflicting id").is_err(),
+            "accepted a conflicting block ID"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn module_time_uses_the_active_era_and_rfc3339_genesis() -> Result<()> {
+        let mut wire = json!({
+            "genesis_time": "2026-01-01T00:00:00Z", "current_epoch": 11, "current_slot": 234,
+            "era_timings": {
+                "0": {"slot_duration_ms": 500},
+                "9": {"slot_duration_ms": 1000},
+                "10": {"slot_duration_ms": 1250},
+                "12": {"slot_duration_ms": 1500}
+            }
+        });
+        let time = parse_time_status(&wire)?;
+        ensure!(time.genesis_time_unix_ms == 1_767_225_600_000);
+        ensure!(time.slot_duration_ms == 1250);
+        *wire.get_mut("era_timings").context("missing era timings")? =
+            json!({"12": {"slot_duration_ms": 1500}});
+        ensure!(
+            parse_time_status(&wire).is_err(),
+            "accepted timings with no active era"
+        );
         Ok(())
     }
 

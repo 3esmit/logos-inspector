@@ -168,7 +168,7 @@ TestCase {
                 callback) {
             return gateway.request("decodeInstruction", [
                 String(programId || ""),
-                Array.isArray(words) ? words : [],
+                words,
                 String(idlJson || ""),
                 Array.isArray(accounts) ? accounts : []
             ], callback)
@@ -3232,7 +3232,11 @@ TestCase {
         compare(gateway.requestCount("zoneL2Transaction"), 1)
     }
 
-    function test_private_submitted_transaction_decodes_only_frozen_local_receipt() {
+    function test_private_submitted_transaction_decodes_only_frozen_local_receipt_data() {
+        return [{ tag: "words", actor: false }, { tag: "Borsh", actor: true }]
+    }
+
+    function test_private_submitted_transaction_decodes_only_frozen_local_receipt(data) {
         zoneState.appModel = decodeAppModel
         const programId = "cd".repeat(32)
         const idlJson = JSON.stringify({
@@ -3273,6 +3277,11 @@ TestCase {
             privateSyncPending: true
         }
 
+        if (data.actor) {
+            delete input.instructionWords
+            input.messageHex = "000709"
+            input.programAccountId = "header-account"
+        }
         verify(l2BlockState.openSubmittedL2Transaction(transaction.hash,
             "seq-a", input) !== null)
         const detailRequest = gateway.lastRequest("zoneL2Transaction")
@@ -3294,8 +3303,13 @@ TestCase {
         const decodeRequest = gateway.lastRequest("decodeInstruction")
         verify(traceRequest !== null)
         verify(decodeRequest !== null)
-        compare(decodeRequest.args[0], programId)
-        compare(decodeRequest.args[1].join(","), "0,7,9")
+        if (data.actor) {
+            compare(decodeRequest.args[0], "header-account")
+            compare(decodeRequest.args[1].messageHex, "000709")
+        } else {
+            compare(decodeRequest.args[0], programId)
+            compare(decodeRequest.args[1].join(","), "0,7,9")
+        }
         compare(decodeRequest.args[2], idlJson)
         compare(decodeRequest.args[3].join(","),
             "Public/sender,Private/recipient")
@@ -3432,7 +3446,11 @@ TestCase {
         compare(l2BlockState.l2SubmittedTransactionLocalDecode, null)
     }
 
-    function test_l2_transaction_detail_auto_traces_same_source_and_fences_trace_race() {
+    function test_l2_transaction_detail_auto_traces_same_source_and_fences_trace_race_data() {
+        return [{ tag: "legacy", actor: false }, { tag: "deployed", actor: true }]
+    }
+
+    function test_l2_transaction_detail_auto_traces_same_source_and_fences_trace_race(data) {
         zoneState.appModel = decodeAppModel
         decodeAppModel.transactionIdlEntries = [{
             key: "first-token-idl",
@@ -3450,7 +3468,14 @@ TestCase {
         decodeRegistry.count = 2
         loadConfiguredL2Zone()
         const transaction = l2Transaction("e".repeat(64))
-        transaction.program_id_hex = "cd".repeat(32)
+        if (data.actor) {
+            transaction.program_id_hex = null
+            transaction.program_account_id = "cd".repeat(32)
+            transaction.instruction_data = []
+            transaction.message_bytes = [0, 1]
+        } else {
+            transaction.program_id_hex = "cd".repeat(32)
+        }
 
         verify(l2BlockState.openL2Transaction(transaction.hash, "seq-a") !== null)
         const detailRequest = gateway.lastRequest("zoneL2Transaction")

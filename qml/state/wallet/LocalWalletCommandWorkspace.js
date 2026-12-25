@@ -1,3 +1,5 @@
+.import "LocalWalletOperationDrafts.js" as Drafts
+
 function operationRows(model) {
     const rows = Array.isArray(model.localWalletOperations) ? model.localWalletOperations.slice() : []
     if (!rows.length) {
@@ -17,7 +19,8 @@ function sendReady(model) {
     const keys = String(model.walletSendToKeys || "").trim()
     const npk = String(model.walletSendToNpk || "").trim()
     const vpk = String(model.walletSendToVpk || "").trim()
-    return from.length > 0 && amount.length > 0 && (to.length > 0 || keys.length > 0 || (npk.length > 0 && vpk.length > 0))
+    const initialKey = String(model.walletSendToInitialKey || "").trim()
+    return from.length > 0 && amount.length > 0 && Drafts.validRecipient(to, keys, npk, vpk, initialKey)
 }
 
 function walletCommandArgs(model) {

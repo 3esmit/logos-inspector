@@ -1,8 +1,7 @@
 use std::fmt;
 
-use common::block::{Block as SequencerBlock, HashableBlockData};
+use lb_core::mantle::{traits::Hashable as _, transactions::Ops};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChannelOperationDecodeError {
@@ -34,7 +33,7 @@ pub(crate) enum InscriptionClassification {
 pub(crate) enum DecodedChannelOperationKind {
     Configuration {
         keys: Vec<String>,
-        withdraw_threshold: String,
+        withdraw_threshold: Option<String>,
     },
     Inscription {
         parent: String,
@@ -68,6 +67,20 @@ impl DecodedChannelOperation {
     }
 }
 
+/// Current Mantle JSON serializes the fork digest and operations without
+/// the computed hash. Use the same SDK operation encoding as the node.
+pub(crate) fn canonical_mantle_transaction_hash(mantle_transaction: &Value) -> Option<String> {
+    let transaction = serde_json::from_value::<Ops>(mantle_transaction.clone()).ok()?;
+    Some(hex::encode(transaction.hash().0))
+}
+
+pub(crate) fn mantle_transaction_hash(mantle_tx: &Value) -> Option<String> {
+    match mantle_tx.get("hash") {
+        Some(value) => value.as_str().map(ToOwned::to_owned),
+        None => canonical_mantle_transaction_hash(mantle_tx),
+    }
+}
+
 pub(crate) fn decode_block_channel_operations(
     block: &Value,
 ) -> ChannelOperationDecodeResult<Vec<DecodedChannelOperation>> {
@@ -85,15 +98,15 @@ pub(crate) fn decode_block_channel_operations(
         let Some(operations) = mantle_tx.get("ops").and_then(Value::as_array) else {
             continue;
         };
+        let transaction_hash = mantle_transaction_hash(mantle_tx);
         for (index, operation) in operations.iter().enumerate() {
             let operation_index = u32::try_from(index).map_err(|_| {
                 ChannelOperationDecodeError::Overflow(
                     "transaction operation index exceeds u32".to_owned(),
                 )
             })?;
-            let transaction_hash = mantle_tx.get("hash").and_then(Value::as_str);
             if let Some(operation) =
-                decode_channel_operation(transaction_hash, operation_index, operation)?
+                decode_channel_operation(transaction_hash.as_deref(), operation_index, operation)?
             {
                 decoded.push(operation);
             }
@@ -179,14 +192,38 @@ fn parse_configuration(
             "ChannelConfig keys are empty".to_owned(),
         ));
     }
-    let withdraw_threshold = payload
-        .get("withdraw_threshold")
-        .and_then(integer_text)
-        .ok_or_else(|| {
+    // Older chains have separate withdrawal and configuration thresholds.
+    // Only the latter exists in LB 0.5, so never infer a withdrawal policy.
+    let withdraw_threshold = match payload.get("withdraw_threshold") {
+        Some(value) => Some(integer_text(value).ok_or_else(|| {
             ChannelOperationDecodeError::Invalid(
-                "ChannelConfig withdraw_threshold is missing".to_owned(),
+                "ChannelConfig withdraw_threshold is invalid".to_owned(),
             )
-        })?;
+        })?),
+        None => {
+            let threshold = payload
+                .get("configuration_threshold")
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok());
+            if threshold
+                .is_none_or(|threshold| threshold == 0 || usize::from(threshold) > keys.len())
+            {
+                return Err(ChannelOperationDecodeError::Invalid(
+                    "ChannelConfig configuration_threshold is invalid".to_owned(),
+                ));
+            }
+            let parent = payload
+                .get("parent")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    ChannelOperationDecodeError::Invalid(
+                        "ChannelConfig parent is missing".to_owned(),
+                    )
+                })?;
+            canonical_hex(parent, "ChannelConfig parent")?;
+            None
+        }
+    };
     Ok((
         channel_id,
         DecodedChannelOperationKind::Configuration {
@@ -232,24 +269,15 @@ fn parse_inscription(
 pub(crate) fn classify_inscription(
     bytes: &[u8],
 ) -> ChannelOperationDecodeResult<InscriptionClassification> {
-    let Ok(block) = borsh::from_slice::<SequencerBlock>(bytes) else {
-        return Ok(InscriptionClassification::Raw);
-    };
-    let hashable = HashableBlockData::from(block.clone());
-    let encoded = borsh::to_vec(&hashable).map_err(|error| {
+    let integrity = crate::lez::sequencer_block_integrity(bytes).map_err(|error| {
         ChannelOperationDecodeError::Invalid(format!(
             "failed to re-encode Sequencer block: {error}"
         ))
     })?;
-    const PREFIX: &[u8; 32] = b"/LEE/v0.3/Message/Block/\x00\x00\x00\x00\x00\x00\x00\x00";
-    let mut hasher = Sha256::new();
-    hasher.update(PREFIX);
-    hasher.update(encoded);
-    let computed: [u8; 32] = hasher.finalize().into();
-    Ok(if computed == block.header.hash.0 {
-        InscriptionClassification::SequencerBlock
-    } else {
-        InscriptionClassification::Conflicting
+    Ok(match integrity {
+        Some(true) => InscriptionClassification::SequencerBlock,
+        Some(false) => InscriptionClassification::Conflicting,
+        None => InscriptionClassification::Raw,
     })
 }
 
@@ -393,6 +421,75 @@ mod tests {
         ensure!(
             deposit.operation_index == 1,
             "operation index was not retained"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn configuration_without_a_withdrawal_policy_preserves_that_distinction() -> anyhow::Result<()>
+    {
+        let tx_hash = "ab".repeat(32);
+        let mut op = json!({
+            "opcode": 16, "payload": {
+                "channel": "12".repeat(32), "parent": "00".repeat(32),
+                "keys": ["34".repeat(32)],
+                "posting_timeframe": 10, "posting_timeout": 11,
+                "configuration_threshold": 1
+            }
+        });
+        let decoded = decode_channel_operation(Some(&tx_hash), 0, &op)?
+            .context("missing channel operation")?;
+        ensure!(
+            matches!(
+                decoded.kind,
+                DecodedChannelOperationKind::Configuration {
+                    withdraw_threshold: None,
+                    ..
+                }
+            ),
+            "configuration did not preserve the absent withdrawal policy: {:?}",
+            decoded.kind
+        );
+        for threshold in [0, 2] {
+            *op.pointer_mut("/payload/configuration_threshold")
+                .context("fixture missing threshold")? = json!(threshold);
+            ensure!(
+                decode_channel_operation(Some(&tx_hash), 0, &op).is_err(),
+                "accepted configuration threshold {threshold} for one key"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn current_mantle_operations_derive_missing_ids_but_reject_malformed_ones() -> anyhow::Result<()>
+    {
+        let mantle = json!({
+            "fork_digest": "02".repeat(32), "ops": [{
+                "opcode": 17, "payload": {
+                    "channel_id": "01".repeat(32), "parent": "00".repeat(32),
+                    "inscription": "00", "signer": "00".repeat(32), "mini_blocks": []
+                }
+            }]
+        });
+        let canonical = serde_json::from_value::<Ops>(mantle.clone())?.hash();
+        let mut block = json!({"transactions": [{"mantle_tx": mantle, "ops_proofs": []}]});
+        let decoded = decode_block_channel_operations(&block)?;
+        ensure!(
+            decoded
+                .first()
+                .context("missing operation")?
+                .transaction_hash
+                == hex::encode(canonical.0)
+        );
+        block
+            .pointer_mut("/transactions/0/mantle_tx")
+            .and_then(Value::as_object_mut)
+            .context("missing mantle_tx")?
+            .insert("hash".to_owned(), Value::Null);
+        ensure!(
+            decode_block_channel_operations(&block).is_err(),
+            "accepted an explicit null transaction hash"
         );
         Ok(())
     }

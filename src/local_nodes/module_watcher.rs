@@ -38,6 +38,7 @@ use super::{
     model::{LocalDevnetRecord, LocalNodeConfigRecord, LocalNodesState},
     process::process_group_has_live_members,
     runtime::LogoscoreRuntimeProfile,
+    storage_liveness,
 };
 
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -425,6 +426,7 @@ enum IndexerModuleHealth {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StorageModuleHealth {
+    RunningOnly(bool),
     NotInitialized,
     Stopped,
     Running,
@@ -1459,17 +1461,39 @@ fn reconcile_storage_liveness(
     let deadline = now.checked_add(STORAGE_STATUS_PROBE_TIMEOUT).unwrap_or(now);
     let control = CommandControl::new(cancellation.clone(), deadline);
     let module = storage_module_id();
-    let health = runtime
-        .call_controlled(module, "lifecycleStatus", &[], control)
-        .and_then(|output| normalize_module_call_value(module, "lifecycleStatus", output.value))
-        .map_or(StorageModuleHealth::Unknown, |value| {
-            storage_module_health(&value)
-        });
+    let metadata = runtime.module_info_controlled(module, control.clone()).ok();
+    let health = probe_storage_health(metadata.as_ref().map(|output| &output.value), |method| {
+        runtime
+            .call_controlled(module, method, &[], control)
+            .map(|output| output.value)
+    });
     for probe in probes.iter_mut().filter(|probe| {
         probe.kind == NodeKind::Storage && probe.module_availability == ModuleAvailability::Loaded
     }) {
         apply_storage_module_health(probe, health);
     }
+}
+
+fn probe_storage_health(
+    metadata: Option<&Value>,
+    call: impl FnOnce(&str) -> Result<Value>,
+) -> StorageModuleHealth {
+    if metadata.is_some_and(storage_liveness::supported) {
+        return call(storage_liveness::METHOD)
+            .ok()
+            .and_then(storage_liveness::running)
+            .map_or(
+                StorageModuleHealth::Unknown,
+                StorageModuleHealth::RunningOnly,
+            );
+    }
+    call("lifecycleStatus")
+        .and_then(|value| {
+            normalize_module_call_value(storage_module_id(), "lifecycleStatus", value)
+        })
+        .map_or(StorageModuleHealth::Unknown, |value| {
+            storage_module_health(&value)
+        })
 }
 
 fn storage_module_health(value: &Value) -> StorageModuleHealth {
@@ -1488,6 +1512,20 @@ fn storage_module_health(value: &Value) -> StorageModuleHealth {
 
 fn apply_storage_module_health(probe: &mut NodeLivenessProbe, health: StorageModuleHealth) {
     match health {
+        StorageModuleHealth::RunningOnly(running) => {
+            // isRunning() gives no context or transition information. Keep
+            // pending operations subject to their existing confirmation timeout.
+            probe.module_context_initialized = None;
+            probe.alive = running;
+            probe.liveness_known = !probe.is_pending();
+            probe.unavailable_detail = if probe.is_pending() {
+                Some("Storage isRunning() cannot confirm a lifecycle transition")
+            } else if !running {
+                Some("Storage module reports no running Storage node")
+            } else {
+                None
+            };
+        }
         StorageModuleHealth::Running => {
             probe.alive = true;
             probe.liveness_known = true;
@@ -2256,7 +2294,7 @@ fn unavailable_event(probe: &NodeLivenessProbe, detail: &str) -> Result<ModuleTr
 mod tests {
     use std::collections::BTreeMap;
 
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
 
     use super::*;
     use crate::local_nodes::{LocalNodeConfigRecord, LocalNodeDeployment};
@@ -2771,6 +2809,88 @@ mod tests {
                 && node.indexer_error.is_none()
         );
         Ok(())
+    }
+
+    #[test]
+    fn storage_boolean_probe_preserves_context_and_pending_actions() -> Result<()> {
+        let metadata = json!({"name":"storage_module","methods":[{"name":"isRunning","signature":"isRunning()"}]});
+        for running in [true, false] {
+            let mut called_method = None;
+            let health = probe_storage_health(Some(&metadata), |method| {
+                called_method = Some(method.to_owned());
+                Ok(json!({"result":running}))
+            });
+            anyhow::ensure!(
+                called_method.as_deref() == Some("isRunning"),
+                "expected Storage isRunning probe, got {called_method:?}"
+            );
+            let mut probe = probe_for(
+                NodeKind::Storage,
+                NodeLifecycleState::Unknown,
+                false,
+                ModuleAvailability::Loaded,
+            )?;
+            apply_storage_module_health(&mut probe, health);
+            anyhow::ensure!(probe.alive == running);
+            anyhow::ensure!(probe.liveness_known);
+            anyhow::ensure!(probe.module_context_initialized.is_none());
+
+            let directory = tempfile::tempdir()?;
+            let mut state = state_with_node(
+                &directory,
+                NodeKind::Storage,
+                NodeLifecycleState::Unknown,
+                None,
+            );
+            let (changed, _) = apply_liveness_observation(&mut state, &[probe])?;
+            anyhow::ensure!(changed);
+            let node = only_node(&state)?;
+            anyhow::ensure!(node.installed);
+            let expected = if running {
+                NodeLifecycleState::Running
+            } else {
+                NodeLifecycleState::Stopped
+            };
+            anyhow::ensure!(
+                node.lifecycle_state == expected,
+                "expected Storage state {expected:?}, got {:?}",
+                node.lifecycle_state
+            );
+            anyhow::ensure!(state.module_context_topology_id(NodeKind::Storage) == Some("devnet"));
+
+            let mut pending = probe_for(
+                NodeKind::Storage,
+                if running {
+                    NodeLifecycleState::Starting
+                } else {
+                    NodeLifecycleState::Stopping
+                },
+                false,
+                ModuleAvailability::Loaded,
+            )?;
+            apply_storage_module_health(&mut pending, health);
+            anyhow::ensure!(!pending.liveness_known);
+            anyhow::ensure!(pending.module_context_initialized.is_none());
+        }
+        anyhow::ensure!(
+            probe_storage_health(Some(&metadata), |_| Ok(json!("true")))
+                == StorageModuleHealth::Unknown,
+            "Storage accepted a string as a boolean liveness result"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_storage_lifecycle_never_retries_with_boolean_status() {
+        let metadata = json!({"methods":[
+            {"name":"isRunning","signature":"isRunning()"},
+            {"name":"lifecycleStatus","signature":"lifecycleStatus()"}
+        ]});
+        let health = probe_storage_health(Some(&metadata), |method| {
+            assert_eq!(method, "lifecycleStatus");
+            Ok(json!(true))
+        });
+        assert_eq!(health, StorageModuleHealth::Unknown);
     }
 
     #[test]

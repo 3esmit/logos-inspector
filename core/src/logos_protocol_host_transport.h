@@ -10,31 +10,19 @@
 
 struct LogosProtocolApi
 {
-    using ClientCreateFn = lp_client* (*)(
-        const char*,
-        const char*,
-        const char*,
-        const char*);
+    using ClientCreateFn = decltype(&lp_client_create);
+    using ClientDestroyFn = decltype(&lp_client_destroy);
+    using InvokeAsyncFn = decltype(&lp_invoke_async);
+    using SubscribeFn = decltype(&lp_subscribe);
+    using UnsubscribeFn = decltype(&lp_unsubscribe);
+
+    // An injected adapter may supply explicit instance targeting.
     using ClientCreateInstanceFn = lp_client* (*)(
         const char*,
         const char*,
         const char*,
         const char*,
         const char*);
-    using ClientDestroyFn = void (*)(lp_client*);
-    using InvokeAsyncFn = int (*)(
-        lp_client*,
-        const char*,
-        const char*,
-        int,
-        lp_result_cb,
-        void*);
-    using SubscribeFn = lp_subscription* (*)(
-        lp_client*,
-        const char*,
-        lp_event_cb,
-        void*);
-    using UnsubscribeFn = void (*)(lp_subscription*);
 
     ClientCreateFn clientCreate = nullptr;
     ClientCreateInstanceFn clientCreateInstance = nullptr;

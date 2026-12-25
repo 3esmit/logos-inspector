@@ -64,6 +64,15 @@ function createAccount(root) {
     )
 }
 
+function validRecipient(to, keys, npk, vpk, initialKey) {
+    const pair = npk.length > 0 && vpk.length > 0
+    if (!pair && (npk.length > 0 || vpk.length > 0)) {
+        return false
+    }
+    return Number(to.length > 0) + Number(keys.length > 0)
+        + Number(pair) + Number(initialKey.length > 0) === 1
+}
+
 function sendTransaction(root) {
     const title = qsTr("Wallet send")
     const busy = busyDraft(root, title)
@@ -80,14 +89,18 @@ function sendTransaction(root) {
         to_keys: String(root.sendToKeys || "").trim(),
         to_npk: String(root.sendToNpk || "").trim(),
         to_vpk: String(root.sendToVpk || "").trim(),
-        to_identifier: String(root.sendToIdentifier || "").trim(),
+        to_initial_key: String(root.sendToInitialKey || "").trim(),
         amount: String(root.sendAmount || "").trim()
     }
     if (!payload.from.length || !payload.amount.length) {
         return invalid(title, qsTr("Sender and amount are required."))
     }
-    if (!payload.to.length && !payload.to_keys.length && (!payload.to_npk.length || !payload.to_vpk.length)) {
-        return invalid(title, qsTr("Recipient account, keys file, or NPK/VPK pair is required."))
+    if (!validRecipient(payload.to, payload.to_keys, payload.to_npk, payload.to_vpk, payload.to_initial_key)) {
+        return invalid(title, qsTr("Choose one recipient account, initial key, keys file, or NPK/VPK pair."))
+    }
+    const identifier = String(root.sendToIdentifier || "").trim()
+    if (identifier.length) {
+        payload.to_identifier = identifier
     }
     return request(
         title,

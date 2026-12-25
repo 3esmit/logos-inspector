@@ -246,7 +246,7 @@ async fn wait_for_termination_signal() -> std::io::Result<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
     use serde_json::json;
 
     use super::*;

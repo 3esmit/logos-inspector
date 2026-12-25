@@ -1,17 +1,22 @@
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result, bail};
-use lb_core::mantle::{MantleTx, Transaction as _};
+#[cfg(test)]
+use lb_core::mantle::{traits::Hashable as _, transactions::Ops};
 use serde_json::{Value, json};
 
 use crate::{
     AccountReport, AccountTransactionSummary, IndexerBlockReport, IndexerStatusReport, ProbeReport,
     TransactionSummary,
-    blockchain::BlockchainNodeReport,
+    blockchain::{BlockchainNodeReport, channel_operations::canonical_mantle_transaction_hash},
+    inspection::catalog::{
+        CatalogL1Source as _, LogoscoreCatalogL1Source, restore_block_header_id,
+    },
     lez::{
-        indexer_account_report, summarize_account_transaction, summarize_indexer_status_response,
-        validated_indexer_module_block_for_hash, validated_indexer_module_block_for_id,
-        validated_indexer_module_block_report, validated_indexer_module_transaction_summary,
+        indexer_module_account_report, summarize_account_transaction,
+        summarize_indexer_status_response, validated_indexer_module_block_for_hash,
+        validated_indexer_module_block_for_id, validated_indexer_module_block_report,
+        validated_indexer_module_transaction_summary,
     },
     modules::logos_core::{ModuleTransportKind, SharedModuleTransport},
     support::entity_id::normalize_block_id_text,
@@ -33,7 +38,7 @@ pub(crate) async fn blockchain_node_report(
     transport: &SharedModuleTransport,
     transport_kind: ModuleTransportKind,
 ) -> BlockchainNodeReport {
-    let (cryptarchia_info, headers, network_info, mantle_metrics) =
+    let (cryptarchia_info, network_info) =
         blockchain_diagnostic_reads(transport, transport_kind).await;
 
     BlockchainNodeReport {
@@ -43,20 +48,20 @@ pub(crate) async fn blockchain_node_report(
             "blockchain_module.get_cryptarchia_info",
             cryptarchia_info.map(crate::blockchain::normalize_cryptarchia_info),
         ),
-        headers: ProbeReport::from_result(
+        headers: ProbeReport::err(
             "headers",
-            "blockchain_module.get_cryptarchia_headers",
-            headers,
+            BLOCKCHAIN_MODULE,
+            "Blockchain module 0.5 does not expose header diagnostics. Use direct RPC.",
         ),
         network_info: ProbeReport::from_result(
             "network info",
             "blockchain_module.get_network_info",
             network_info,
         ),
-        mantle_metrics: ProbeReport::from_result(
+        mantle_metrics: ProbeReport::err(
             "mantle metrics",
-            "blockchain_module.get_mantle_metrics",
-            mantle_metrics,
+            BLOCKCHAIN_MODULE,
+            "Blockchain module 0.5 does not expose Mantle metrics. Use direct RPC.",
         ),
     }
 }
@@ -64,22 +69,13 @@ pub(crate) async fn blockchain_node_report(
 async fn blockchain_diagnostic_reads(
     transport: &SharedModuleTransport,
     transport_kind: ModuleTransportKind,
-) -> (Result<Value>, Result<Value>, Result<Value>, Result<Value>) {
+) -> (Result<Value>, Result<Value>) {
     let cryptarchia_info = || {
         transport_call_value(
             transport,
             transport_kind,
             BLOCKCHAIN_MODULE,
             "get_cryptarchia_info",
-            Vec::new(),
-        )
-    };
-    let headers = || {
-        transport_call_value(
-            transport,
-            transport_kind,
-            BLOCKCHAIN_MODULE,
-            "get_cryptarchia_headers",
             Vec::new(),
         )
     };
@@ -92,29 +88,9 @@ async fn blockchain_diagnostic_reads(
             Vec::new(),
         )
     };
-    let mantle_metrics = || {
-        transport_call_value(
-            transport,
-            transport_kind,
-            BLOCKCHAIN_MODULE,
-            "get_mantle_metrics",
-            Vec::new(),
-        )
-    };
-
     match transport_kind {
-        ModuleTransportKind::LogoscoreCli => (
-            cryptarchia_info().await,
-            headers().await,
-            network_info().await,
-            mantle_metrics().await,
-        ),
-        ModuleTransportKind::Module => tokio::join!(
-            cryptarchia_info(),
-            headers(),
-            network_info(),
-            mantle_metrics(),
-        ),
+        ModuleTransportKind::LogoscoreCli => (cryptarchia_info().await, network_info().await),
+        ModuleTransportKind::Module => tokio::join!(cryptarchia_info(), network_info()),
     }
 }
 
@@ -139,21 +115,21 @@ pub(crate) async fn blockchain_finalized_blocks(
     limit: u64,
 ) -> Result<Value> {
     crate::blockchain::validate_blockchain_slot_range(slot_from, slot_to)?;
-    let limit = limit.clamp(1, 500);
-    let mut blocks = transport_call_value(
-        transport,
-        transport_kind,
-        BLOCKCHAIN_MODULE,
-        "get_finalized_blocks_range",
-        vec![json!(slot_from), json!(slot_to), json!(limit)],
-    )
-    .await?;
-    blocks = crate::blockchain::bedrock::normalize_finalized_blocks_range(blocks)
-        .context("blockchain_module.get_finalized_blocks_range returned an invalid response")?;
-    if transport_kind == ModuleTransportKind::LogoscoreCli {
-        blocks = enrich_cli_mantle_transaction_hashes(blocks);
-    }
-    Ok(blocks)
+    anyhow::ensure!(
+        transport.kind() == transport_kind,
+        "resolved module transport `{}` is unavailable; active transport is `{}`",
+        transport_kind.as_str(),
+        transport.kind().as_str(),
+    );
+    let limit = usize::try_from(limit.clamp(1, 500))?;
+    let source = LogoscoreCatalogL1Source::new(transport.clone())?;
+    let snapshot = source.chain_status().await?.snapshot;
+    let events = source
+        .immutable_block_events(slot_from, slot_to, limit, &snapshot)
+        .await?;
+    let blocks = crate::blockchain::bedrock::normalize_finalized_blocks_range(events)
+        .context("blockchain_module.get_blocks returned an invalid immutable range")?;
+    Ok(enrich_mantle_transaction_hashes(blocks))
 }
 
 async fn blockchain_blocks_read(
@@ -172,9 +148,12 @@ async fn blockchain_blocks_read(
         vec![json!(slot_from), json!(slot_to)],
     )
     .await?;
-    if transport_kind == ModuleTransportKind::LogoscoreCli {
-        blocks = enrich_cli_mantle_transaction_hashes(blocks);
+    if let Some(items) = blocks.as_array_mut() {
+        for block in items {
+            restore_block_header_id(block)?;
+        }
     }
+    blocks = enrich_mantle_transaction_hashes(blocks);
     if transport_kind != ModuleTransportKind::LogoscoreCli
         || slot_to == 0
         || !blocks.as_array().is_some_and(Vec::is_empty)
@@ -241,10 +220,7 @@ pub(crate) async fn blockchain_block(
         vec![json!(block_id)],
     )
     .await?;
-    if transport_kind != ModuleTransportKind::LogoscoreCli {
-        return Ok(block);
-    }
-    Ok(enrich_cli_mantle_transaction_hashes(
+    Ok(enrich_mantle_transaction_hashes(
         normalize_tip_parent_block(block, &block_id)?,
     ))
 }
@@ -406,25 +382,24 @@ pub(crate) async fn indexer_transaction(
     )?))
 }
 
-pub(crate) async fn indexer_account_at_block(
+pub(crate) async fn indexer_current_account(
     transport: &SharedModuleTransport,
     transport_kind: ModuleTransportKind,
     account_id: &str,
-    block_id: u64,
 ) -> Result<AccountReport> {
     let account_id = required_text(account_id, "account id")?;
     let value = transport_call_value(
         transport,
         transport_kind,
         INDEXER_MODULE,
-        "getAccountAtBlock",
-        vec![json!(account_id), json!(block_id.to_string())],
+        "getAccount",
+        vec![json!(account_id)],
     )
     .await?;
     if empty_module_lookup(&value) {
-        bail!("getAccountAtBlock returned no account");
+        bail!("getAccount returned no account");
     }
-    indexer_account_report(&value, account_id)
+    indexer_module_account_report(&value, account_id)
 }
 
 pub(crate) async fn account_transactions_by_account(
@@ -533,8 +508,7 @@ async fn cli_tip_parent_blocks(
             vec![json!(block_id)],
         )
         .await?;
-        let block =
-            enrich_cli_mantle_transaction_hashes(normalize_tip_parent_block(block, &block_id)?);
+        let block = enrich_mantle_transaction_hashes(normalize_tip_parent_block(block, &block_id)?);
         let slot = tip_parent_block_slot(&block)?;
         if slot < slot_from {
             return Ok(sort_and_limit_blocks(
@@ -587,6 +561,7 @@ fn cli_tip_block_id(info: &Value) -> Result<String> {
 }
 
 fn normalize_tip_parent_block(mut block: Value, requested_id: &str) -> Result<Value> {
+    restore_block_header_id(&mut block)?;
     let header = block
         .get_mut("header")
         .and_then(Value::as_object_mut)
@@ -609,23 +584,23 @@ fn normalize_tip_parent_block(mut block: Value, requested_id: &str) -> Result<Va
 }
 
 /// Restore the canonical Mantle transaction identity omitted by the current
-/// `blockchain_module` CLI serializer. The module still supplies the exact
+/// `blockchain_module` serializer. The module still supplies the exact
 /// Mantle transaction payload, so derive only absent hashes with the same
 /// protocol implementation that defines the serialized HTTP API.
-fn enrich_cli_mantle_transaction_hashes(mut value: Value) -> Value {
+fn enrich_mantle_transaction_hashes(mut value: Value) -> Value {
     match &mut value {
         Value::Array(blocks) => {
             for block in blocks {
-                enrich_cli_block_mantle_transaction_hashes(block);
+                enrich_block_mantle_transaction_hashes(block);
             }
         }
-        Value::Object(_) => enrich_cli_block_mantle_transaction_hashes(&mut value),
+        Value::Object(_) => enrich_block_mantle_transaction_hashes(&mut value),
         _ => {}
     }
     value
 }
 
-fn enrich_cli_block_mantle_transaction_hashes(block: &mut Value) {
+fn enrich_block_mantle_transaction_hashes(block: &mut Value) {
     let Some(transactions) = block.get_mut("transactions").and_then(Value::as_array_mut) else {
         return;
     };
@@ -633,11 +608,7 @@ fn enrich_cli_block_mantle_transaction_hashes(block: &mut Value) {
         let Some(mantle_transaction) = transaction.get_mut("mantle_tx") else {
             continue;
         };
-        let hash_is_present = mantle_transaction
-            .get("hash")
-            .and_then(Value::as_str)
-            .is_some_and(|hash| !hash.trim().is_empty());
-        if hash_is_present {
+        if mantle_transaction.get("hash").is_some() {
             continue;
         }
         let Some(hash) = canonical_mantle_transaction_hash(mantle_transaction) else {
@@ -648,12 +619,6 @@ fn enrich_cli_block_mantle_transaction_hashes(block: &mut Value) {
         };
         mantle_transaction.insert("hash".to_owned(), Value::String(hash));
     }
-}
-
-fn canonical_mantle_transaction_hash(mantle_transaction: &Value) -> Option<String> {
-    let transaction = serde_json::from_value::<MantleTx>(mantle_transaction.clone()).ok()?;
-    let hash = transaction.hash();
-    Some(hex::encode(hash.0))
 }
 
 fn tip_parent_block_slot(block: &Value) -> Result<u64> {
@@ -768,54 +733,27 @@ mod tests {
                 Err(anyhow::anyhow!("unexpected module `{module}`"))
             } else if method == "get_blocks" && args == vec![json!(100_u64), json!(130_u64)] {
                 Ok(json!([]))
-            } else if method == "get_finalized_blocks_range" {
-                match args.as_slice() {
-                    [_, slot_to, _] => match slot_to.as_u64() {
-                        Some(slot_to) => Ok(json!([
-                            {
-                                "block": {
-                                    "header": { "id": test_hash('p'), "slot": slot_to },
-                                    "transactions": []
-                                },
-                                "tip": test_hash('p'),
-                                "tip_slot": slot_to,
-                                "lib": test_hash('f'),
-                                "lib_slot": slot_to.saturating_sub(1)
-                            },
-                            {
-                                "block": {
-                                    "header": {
-                                        "id": test_hash('f'),
-                                        "slot": slot_to.saturating_sub(1)
-                                    },
-                                    "transactions": []
-                                },
-                                "tip": test_hash('p'),
-                                "tip_slot": slot_to,
-                                "lib": test_hash('f'),
-                                "lib_slot": slot_to.saturating_sub(1)
-                            }
-                        ])),
-                        None => Err(anyhow::anyhow!(
-                            "unexpected finalized block range end {slot_to:?}"
-                        )),
-                    },
-                    _ => Err(anyhow::anyhow!(
-                        "unexpected finalized block range arguments {args:?}"
-                    )),
-                }
+            } else if method == "get_blocks" {
+                let slot_to = args.get(1).and_then(Value::as_u64).unwrap_or_default();
+                Ok(json!([{
+                    "header": { "id": test_hash('f'), "slot": slot_to, "parent_block": test_hash('0') },
+                    "transactions": []
+                }]))
             } else if method == "get_cryptarchia_info" && args.is_empty() {
+                let slot = if transport == ModuleTransportKind::Module {
+                    i32::MAX as u64 + 31
+                } else {
+                    130
+                };
                 Ok(json!({
                     "genesis_id": test_hash('0'),
                     "tip": test_hash('a'),
-                    "slot": 130,
+                    "slot": slot,
+                    "lib": test_hash('f'),
+                    "lib_slot": slot - 1
                 }))
-            } else if method == "get_cryptarchia_headers" && args.is_empty() {
-                Ok(json!([{"slot": 130, "id": test_hash('a')}]))
             } else if method == "get_network_info" && args.is_empty() {
                 Ok(json!({"peers": 3}))
-            } else if method == "get_mantle_metrics" && args.is_empty() {
-                Ok(json!({"transactions": 1}))
             } else if method == "get_block" && args == vec![json!(test_hash('a'))] {
                 Ok(test_block(130, test_hash('b'), 2))
             } else if method == "get_block" && args == vec![json!(test_hash('b'))] {
@@ -911,11 +849,7 @@ mod tests {
                             "tip": test_hash('a'),
                             "slot": 130,
                         })),
-                        "get_cryptarchia_headers" => {
-                            Ok(json!([{"slot": 130, "id": test_hash('a')}]))
-                        }
                         "get_network_info" => Ok(json!({"peers": 3})),
-                        "get_mantle_metrics" => Ok(json!({"transactions": 1})),
                         _ => Err(anyhow::anyhow!("unexpected CLI diagnostic method {method}")),
                     }
                 };
@@ -943,6 +877,7 @@ mod tests {
     fn unhashed_cli_mantle_transaction() -> Value {
         json!({
             "mantle_tx": {
+                "fork_digest": "02".repeat(32),
                 "ops": [{
                     "opcode": 17,
                     "payload": {
@@ -950,6 +885,7 @@ mod tests {
                         "inscription": "00",
                         "parent": "00".repeat(32),
                         "signer": "00".repeat(32),
+                        "mini_blocks": [],
                     }
                 }]
             },
@@ -964,11 +900,17 @@ mod tests {
             .get("mantle_tx")
             .cloned()
             .context("test transaction did not include mantle_tx")?;
-        let mantle_transaction = serde_json::from_value::<MantleTx>(mantle)
-            .context("test transaction did not deserialize as MantleTx")?;
+        let mut incomplete = mantle.clone();
+        incomplete
+            .as_object_mut()
+            .context("test transaction")?
+            .remove("fork_digest");
+        assert_eq!(canonical_mantle_transaction_hash(&incomplete), None);
+        let mantle_transaction = serde_json::from_value::<Ops>(mantle)
+            .context("test transaction did not deserialize as Ops")?;
         let expected = hex::encode(mantle_transaction.hash().0);
         let supplied_hash = "f".repeat(64);
-        let enriched = enrich_cli_mantle_transaction_hashes(json!([{
+        let enriched = enrich_mantle_transaction_hashes(json!([{
             "header": { "slot": 42 },
             "transactions": [
                 transaction,
@@ -1086,7 +1028,10 @@ mod tests {
         assert_eq!(value.pointer("/0/header/id"), Some(&json!(test_hash('f'))));
         assert_eq!(value.pointer("/0/_chain/status"), Some(&json!("finalized")));
         assert_eq!(value.as_array().map(Vec::len), Some(1));
-        assert_eq!(harness.call_methods(), vec!["get_finalized_blocks_range"]);
+        assert_eq!(
+            harness.call_methods(),
+            vec!["get_cryptarchia_info", "get_blocks"]
+        );
         Ok(())
     }
 
@@ -1109,14 +1054,13 @@ mod tests {
             value.pointer("/0/header/slot"),
             Some(&json!(first_slot + 29))
         );
-        assert_eq!(harness.call_methods(), vec!["get_finalized_blocks_range"]);
+        assert_eq!(
+            harness.call_methods(),
+            vec!["get_cryptarchia_info", "get_blocks"]
+        );
         assert_eq!(
             harness.call_arguments(),
-            vec![vec![
-                json!(first_slot),
-                json!(first_slot + 30),
-                json!(20_u64)
-            ]]
+            vec![vec![], vec![json!(first_slot), json!(first_slot + 29)]]
         );
         Ok(())
     }
@@ -1149,7 +1093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_node_report_relays_all_bedrock_diagnostic_reads() -> Result<()> {
+    async fn cli_node_report_only_dispatches_supported_bedrock_diagnostics() -> Result<()> {
         let harness = Arc::new(TipParentTransport::new());
         let transport: SharedModuleTransport = harness.clone();
 
@@ -1179,32 +1123,17 @@ mod tests {
                 .and_then(|value| value.pointer("/cryptarchia_info/genesis_id")),
             Some(&json!(test_hash('0')))
         );
-        assert!(report.headers.ok);
-        assert_eq!(
-            report.headers.value.as_ref(),
-            Some(&json!([{"slot": 130, "id": test_hash('a')}]))
-        );
+        assert!(!report.headers.ok);
         assert!(report.network_info.ok);
         assert_eq!(
             report.network_info.value.as_ref(),
             Some(&json!({"peers": 3}))
         );
-        assert!(report.mantle_metrics.ok);
+        assert!(!report.mantle_metrics.ok);
         assert_eq!(
-            report.mantle_metrics.value.as_ref(),
-            Some(&json!({"transactions": 1}))
+            harness.call_methods(),
+            vec!["get_cryptarchia_info", "get_network_info"]
         );
-
-        let methods = harness.call_methods();
-        assert_eq!(methods.len(), 4);
-        for method in [
-            "get_cryptarchia_info",
-            "get_cryptarchia_headers",
-            "get_network_info",
-            "get_mantle_metrics",
-        ] {
-            assert!(methods.iter().any(|called| called == method));
-        }
         Ok(())
     }
 
@@ -1216,9 +1145,9 @@ mod tests {
         let report = blockchain_node_report(&transport, ModuleTransportKind::LogoscoreCli).await;
 
         assert!(report.cryptarchia_info.ok);
-        assert!(report.headers.ok);
+        assert!(!report.headers.ok);
         assert!(report.network_info.ok);
-        assert!(report.mantle_metrics.ok);
+        assert!(!report.mantle_metrics.ok);
         assert_eq!(harness.peak_calls(), 1);
         Ok(())
     }

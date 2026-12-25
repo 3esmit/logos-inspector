@@ -24,12 +24,6 @@ lp_client* lp_client_create(
     const char* origin_module,
     const char* target_transport_json,
     const char* capability_transport_json);
-lp_client* lp_client_create_instance(
-    const char* target_module,
-    const char* target_instance_id,
-    const char* origin_module,
-    const char* target_transport_json,
-    const char* capability_transport_json);
 void lp_client_destroy(lp_client* client);
 int lp_invoke_async(
     lp_client* client,

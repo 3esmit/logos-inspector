@@ -221,7 +221,7 @@ mod tests {
         time::Duration,
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::json;
 
     use super::*;

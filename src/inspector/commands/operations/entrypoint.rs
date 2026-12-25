@@ -228,7 +228,7 @@ fn settings_backup_import_apply(runner: &impl OperationRunner, args: &Value) -> 
 mod tests {
     use std::cell::RefCell;
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::json;
 
     use super::*;

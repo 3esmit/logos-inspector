@@ -77,6 +77,7 @@ pub(crate) fn normalize_indexer_block(
 pub(crate) fn normalize_account(report: AccountReport) -> L2AccountValue {
     L2AccountValue {
         account_id: report.account_id,
+        account: report.account,
         account_id_base58: report.account_id_base58,
         account_id_hex: report.account_id_hex,
         balance: report.balance,
@@ -99,6 +100,8 @@ pub(crate) fn normalize_activity_row(row: AccountTransactionSummary) -> L2Accoun
         signer_account_ids: row.signer_account_ids,
         nonces: row.nonces,
         instruction_data: row.instruction_data,
+        program_account_id: row.program_account_id,
+        message_bytes: row.message_bytes,
         transfer_outputs: row.transfer_outputs,
         bytecode_len: row.bytecode_len,
     }

@@ -581,7 +581,7 @@ impl BackupImportCoordinator {
     fn allocate_import_id(&self, backup_catalog_id: &str) -> Result<String> {
         let sequence = self
             .next_import_sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| anyhow::anyhow!("backup import identity sequence is exhausted"))?;
@@ -1507,7 +1507,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::json;
 
     use super::super::{

@@ -1783,7 +1783,7 @@ mod tests {
         time::Duration,
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::{Value, json};
     use tokio::{runtime::Runtime, sync::oneshot, task::JoinSet, time::Instant};
 

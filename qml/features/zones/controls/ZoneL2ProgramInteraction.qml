@@ -293,6 +293,49 @@ ColumnLayout {
     }
 
     GridLayout {
+        id: deploymentGrid
+        visible: root.renderedPlan !== null && root.selectedInstruction.length > 0
+        columns: root.width < 720 ? 1 : 2
+        columnSpacing: root.theme.gapSmall
+        rowSpacing: root.theme.gapSmall
+        Layout.fillWidth: true
+
+        FieldRow {
+            id: programAccount
+            objectName: "zoneProgramAccountId"
+            theme: root.theme
+            label: qsTr("Deployed program account")
+            placeholderText: qsTr("Public/<header ID> or blank for legacy words")
+            enabled: !root.submitPending()
+            onTextChanged: root.programInputsChanged()
+        }
+
+        FieldRow {
+            id: rootAccount
+            objectName: "zoneProgramRootAccount"
+            theme: root.theme
+            label: qsTr("Root account name in IDL")
+            placeholderText: qsTr("First IDL account by default")
+            enabled: programAccount.text.trim().length > 0 && !root.submitPending()
+            onTextChanged: root.programInputsChanged()
+        }
+
+        TextAreaField {
+            id: dependencies
+            objectName: "zoneProgramDependencyBinaries"
+            visible: root.privateDraft()
+            theme: root.theme
+            label: qsTr("Private dependencies (optional, one per line)")
+            placeholderText: programAccount.text.trim().length > 0
+                ? qsTr("Public/<account>=/path/to/program.bin") : qsTr("/path/to/legacy-program.bin")
+            enabled: !root.submitPending()
+            rows: 3
+            Layout.columnSpan: deploymentGrid.columns
+            onTextChanged: root.programInputsChanged()
+        }
+    }
+
+    GridLayout {
         objectName: "zoneProgramFieldsGrid"
         visible: root.renderedPlan !== null && root.selectedInstruction.length > 0
         columns: root.width < 720 ? 1 : 2
@@ -594,6 +637,9 @@ ColumnLayout {
         root.selectedInstruction = ""
         root.instructionNames = []
         root.renderedPlan = null
+        programAccount.text = ""
+        rootAccount.text = ""
+        dependencies.text = ""
         root.accountValues = ({})
         root.argumentValues = ({})
         root.reviseAndPlan()
@@ -607,6 +653,7 @@ ColumnLayout {
         root.cancelOpenConfirmation()
         root.selectedInstruction = String(root.instructionNames[index] || "")
         root.renderedPlan = null
+        rootAccount.text = ""
         root.accountValues = ({})
         root.argumentValues = ({})
         root.reviseAndPlan()
@@ -635,13 +682,24 @@ ColumnLayout {
         }
     }
 
+    function programInputsChanged() {
+        if (root.renderedPlan && !root.submitPending()) {
+            root.cancelOpenConfirmation()
+            root.reviseAndPlan()
+        }
+    }
+
     function draftRequest() {
         const entry = root.idlEntryForKey(root.selectedIdlKey) || ({})
         return {
             idlJson: String(entry.json || ""),
             programIdHex: String(entry.programIdHex || ""),
             programBinary: String(entry.programBinary || ""),
-            dependencyBinaries: [],
+            programAccountId: programAccount.text.trim(),
+            rootAccount: programAccount.text.trim().length ? rootAccount.text.trim() : "",
+            dependencyBinaries: root.privateDraft()
+                ? dependencies.text.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0)
+                : [],
             instruction: root.selectedInstruction,
             accounts: root.copyMap(root.accountValues),
             args: root.copyMap(root.argumentValues)
@@ -805,9 +863,6 @@ ColumnLayout {
     }
 
     function privateDraft() {
-        if (root.plan && root.plan.private_mode === true) {
-            return true
-        }
         const values = root.accountValues || {}
         for (const key in values) {
             const references = String(values[key] || "").split(",")
@@ -885,6 +940,23 @@ ColumnLayout {
         return true
     }
 
+    function deploymentRows(value, request) {
+        const rows = []
+        if (value.program_account_id) {
+            rows.push({ label: qsTr("Deployed account"), value: value.program_account_id, copyable: true, monospace: true })
+            rows.push({ label: qsTr("Root account"), value: value.root_account })
+            if (value.fee_payer) {
+                rows.push({ label: qsTr("Fee payer"), value: value.fee_payer, copyable: true, monospace: true })
+            }
+            rows.push({ label: qsTr("Borsh message (hex)"), value: value.message_hex, copyable: true, monospace: true })
+        }
+        const binaries = request && Array.isArray(request.dependencyBinaries) ? request.dependencyBinaries : []
+        for (const binary of binaries) {
+            rows.push({ label: qsTr("Dependency"), value: binary, copyable: true })
+        }
+        return rows
+    }
+
     function previewFactRows() {
         const value = root.preview || ({})
         const artifact = root.execution
@@ -904,7 +976,7 @@ ColumnLayout {
                 && artifact.entry && artifact.entry.programIdHex || "-"),
             copyable: true,
             monospace: true
-        }]
+        }].concat(root.deploymentRows(value, artifact && artifact.request))
     }
 
     function previewTargetRows() {
@@ -983,6 +1055,9 @@ ColumnLayout {
             qsTr("Source: %1").arg(String(target.sourceId || "-")),
             qsTr("Endpoint: %1").arg(String(target.endpoint || "-"))
         ]
+        for (const row of root.deploymentRows(previewValue, confirmation.request)) {
+            lines.push(qsTr("%1: %2").arg(row.label).arg(row.value))
+        }
         const accounts = Array.isArray(previewValue.accounts)
             ? previewValue.accounts : []
         if (accounts.length > 0) {

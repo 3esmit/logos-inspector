@@ -46,12 +46,20 @@ TestCase {
         visible: true
         color: theme.background
 
-        LocalWalletPage {
-            id: page
+        ScrollView {
+            id: pageScroll
 
-            theme: theme
-            model: model
-            width: testWindow.width
+            anchors.fill: parent
+            contentWidth: availableWidth
+            contentHeight: page.implicitHeight
+
+            LocalWalletPage {
+                id: page
+
+                theme: theme
+                model: model
+                width: pageScroll.availableWidth
+            }
         }
     }
 
@@ -70,6 +78,7 @@ TestCase {
         model.walletSendToKeys = ""
         model.walletSendToNpk = ""
         model.walletSendToVpk = ""
+        model.walletSendToInitialKey = ""
         model.walletSendToIdentifier = ""
         model.walletSendAmount = ""
         model.walletAdvancedCommand = ""
@@ -80,6 +89,7 @@ TestCase {
         model.localWalletOperations = []
         model.runtimeOperationHistory = []
         closeAllPopups()
+        pageScroll.contentItem.contentY = 0
     }
 
     function compareArgs(actual, expected) {
@@ -154,10 +164,20 @@ TestCase {
         configureWalletOperation(operation)
         model.localWalletTab = tab
 
+        // The asynchronous tab can expose a button before its layout is ready.
+        tryCompare(waitForChild(page, "localWalletTabLoader"), "status", Loader.Ready)
+        verify(waitForPolish(testWindow))
         const button = waitForChild(page, buttonName)
         const popup = waitForChild(page, popupName)
         compare(popup.opened, false)
         verify(button.enabled)
+        verify(button.visible && button.width > 0 && button.height > 0)
+        const center = button.mapToItem(page, button.width / 2, button.height / 2)
+        pageScroll.contentItem.contentY = Math.max(0, Math.min(
+            pageScroll.contentHeight - pageScroll.availableHeight,
+            center.y - pageScroll.availableHeight / 2))
+        const point = button.mapToItem(testWindow.contentItem, button.width / 2, button.height / 2)
+        verify(testWindow.contentItem.contains(point))
 
         mouseClick(button, button.width / 2, button.height / 2)
         tryCompare(popup, "opened", true)

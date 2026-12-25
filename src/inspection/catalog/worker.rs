@@ -39,10 +39,7 @@ const BLOCKCHAIN_MODULE: &str = "blockchain_module";
 const CATALOG_CLI_METHODS: [(&str, &str); 4] = [
     ("get_cryptarchia_info", "get_cryptarchia_info()"),
     ("get_time_info", "get_time_info()"),
-    (
-        "get_finalized_blocks_range",
-        "get_finalized_blocks_range(int,int,int)",
-    ),
+    ("get_blocks", "get_blocks(uint,uint)"),
     ("get_block", "get_block(QString)"),
 ];
 

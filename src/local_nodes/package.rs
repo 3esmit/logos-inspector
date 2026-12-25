@@ -1840,9 +1840,9 @@ where
 mod tests {
     use std::ffi::OsString;
     #[cfg(unix)]
-    use std::{fs::Permissions, os::unix::fs::PermissionsExt as _, time::Instant};
+    use std::{fs::Permissions, time::Instant};
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::{Value, json};
     #[cfg(unix)]
     use tokio_util::sync::CancellationToken;

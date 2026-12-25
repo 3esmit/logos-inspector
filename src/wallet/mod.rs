@@ -29,9 +29,7 @@ pub use instruction::{
 use profile::{
     LocalWalletProfileInput, detect_wallet_binary, detect_wallet_home,
     local_wallet_binary_is_path_like, local_wallet_readiness, parse_local_wallet_profile,
-    resolve_local_wallet_accounts_profile, resolve_local_wallet_command_profile,
-    resolve_local_wallet_create_profile, resolve_local_wallet_profile,
-    resolve_local_wallet_send_profile, wallet_home_from_environment, wallet_home_is_configured,
+    resolve_local_wallet_profile, wallet_home_from_environment, wallet_home_is_configured,
 };
 use runner::{
     CliLocalWalletRunner, ControlledCliLocalWalletRunner, LocalWalletInvocation, LocalWalletRunner,
@@ -96,6 +94,8 @@ pub struct LocalWalletDeployReport {
     pub exit_status: String,
     #[serde(flatten)]
     pub program: ProgramFileInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_account_id: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stdout: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -187,6 +187,8 @@ struct LocalWalletSendNativeInput {
     to_vpk: String,
     #[serde(default, alias = "toKeys")]
     to_keys: String,
+    #[serde(default, alias = "toInitialKey")]
+    to_initial_key: String,
     #[serde(default, alias = "toIdentifier")]
     to_identifier: String,
     #[serde(default)]
@@ -225,28 +227,135 @@ pub(crate) fn local_wallet_deploy_program_controlled(
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Deployment {
+    header: String,
+    segments: Vec<String>,
+    #[serde(default)]
+    payer: Option<String>,
+    #[serde(default)]
+    immutable: bool,
+}
+
+impl Deployment {
+    fn arguments(
+        &self,
+        segment_count: usize,
+        owned: &[LocalWalletAccountRow],
+    ) -> Result<(lee::AccountId, Vec<String>)> {
+        if segment_count > program_loader_core::MAX_PROGRAM_SEGMENTS {
+            bail!("program exceeds the LEZ loader segment limit");
+        }
+        let require_owned = |id: lee::AccountId, role: &str| -> Result<()> {
+            let typed = format!("Public/{id}");
+            if !owned
+                .iter()
+                .any(|row| row.privacy == "public" && row.typed_id == typed)
+            {
+                bail!("deployment {role} {typed} is not controlled by the selected wallet");
+            }
+            Ok(())
+        };
+        if self.segments.is_empty() || self.segments.len() != segment_count {
+            bail!("program deployment requires exactly {segment_count} segment account(s)");
+        }
+        let header =
+            crate::parse_account_id(&self.header).context("invalid deployment header account")?;
+        require_owned(header, "header")?;
+        let mut accounts = std::collections::BTreeSet::from([header]);
+        let mut args = vec![
+            "--header".to_owned(),
+            format!("Public/{header}"),
+            "--segments".to_owned(),
+        ];
+        for segment in &self.segments {
+            let id =
+                crate::parse_account_id(segment).context("invalid deployment segment account")?;
+            require_owned(id, "segment")?;
+            if !accounts.insert(id) {
+                bail!("deployment header and segment accounts must all be distinct");
+            }
+            args.push(format!("Public/{id}"));
+        }
+        if let Some(payer) = self
+            .payer
+            .as_deref()
+            .filter(|payer| !payer.trim().is_empty())
+        {
+            let payer = crate::parse_account_id(payer).context("invalid deployment fee payer")?;
+            require_owned(payer, "fee payer")?;
+            args.extend(["--payer".to_owned(), format!("Public/{payer}")]);
+        }
+        if self.immutable {
+            args.push("--immutable".to_owned());
+        }
+        Ok((header, args))
+    }
+}
+
 fn local_wallet_deploy_program_with_runner<R: LocalWalletRunner>(
     runner: &R,
     profile: Value,
     program_path: impl AsRef<Path>,
 ) -> Result<LocalWalletDeployReport> {
-    let wallet = resolve_local_wallet_profile(profile, "deploy program binary", false)?;
+    let deployment = profile
+        .get("deployment")
+        .cloned()
+        .map(serde_json::from_value::<Deployment>)
+        .transpose()
+        .context("invalid deployment configuration")?;
+    let wallet = resolve_local_wallet_profile(profile, "deploy program binary")?;
     let path = program_path.as_ref();
-    let program =
+    let mut program =
         program_file_info(path).context("failed to inspect program binary before deployment")?;
     let mut redactions = wallet.redactions();
     redactions.push(program.path.as_str());
+    let (program_account_id, args, command) = if let Some(deployment) = deployment {
+        // Segments are write-once. Check every signer before the first upload.
+        let owned = list_owned_wallet_accounts(runner, &wallet)?;
+        let (header, args) = deployment.arguments(program.segment_count, &owned)?;
+        (
+            Some(header.to_string()),
+            Some(args),
+            "wallet program-loader deploy",
+        )
+    } else {
+        let help = runner.run(
+            &wallet.wallet_binary,
+            &wallet.wallet_home,
+            LocalWalletInvocation::Help,
+            &redactions,
+        )?;
+        if !help.advertises("deploy-program") {
+            bail!(
+                "wallet program-loader deploy requires a header and {} segment account(s) in the deployment configuration",
+                program.segment_count
+            );
+        }
+        (None, None, "wallet deploy-program <program binary>")
+    };
     let output = runner.run(
         &wallet.wallet_binary,
         &wallet.wallet_home,
-        LocalWalletInvocation::DeployProgram { program_path: path },
+        LocalWalletInvocation::DeployProgram {
+            program_path: path,
+            loader_args: args.as_deref(),
+            segment_count: program.segment_count,
+        },
         &redactions,
     )?;
 
+    if let Some(header) = &program_account_id {
+        program.deployment_tx_hash =
+            loader_header_tx_hash(&output.stdout, header, program.segment_count);
+    }
+
     Ok(LocalWalletDeployReport {
+        program_account_id,
         source: "local_wallet_cli".to_owned(),
         status: "submitted".to_owned(),
-        command: "wallet deploy-program <program binary>".to_owned(),
+        command: command.to_owned(),
         operation_detail: "submitted".to_owned(),
         wallet_home_source: wallet.wallet_home_source.clone(),
         submitted_at: unix_time_text(),
@@ -255,6 +364,22 @@ fn local_wallet_deploy_program_with_runner<R: LocalWalletRunner>(
         stderr: local_wallet_output_text(&output.stderr, &redactions),
         program,
     })
+}
+
+// Each segment has its own transaction. Only the final transaction creates the header.
+fn loader_header_tx_hash(stdout: &[u8], header: &str, segment_count: usize) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut hashes = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(hash) = line.strip_prefix("Transaction hash is ") {
+            hashes.push(hash.parse::<common::HashType>().ok()?);
+        } else if line.strip_prefix("Program deployed. Header account id: ") == Some(header)
+            && hashes.len() == segment_count.checked_add(1)?
+        {
+            return hashes.last().map(ToString::to_string);
+        }
+    }
+    None
 }
 
 pub fn local_wallet_sync_private(profile: Value) -> Result<LocalWalletSyncPrivateReport> {
@@ -272,12 +397,20 @@ fn local_wallet_sync_private_with_runner<R: LocalWalletRunner>(
     runner: &R,
     profile: Value,
 ) -> Result<LocalWalletSyncPrivateReport> {
-    let wallet = resolve_local_wallet_profile(profile, "sync private wallet state", false)?;
+    let wallet = resolve_local_wallet_profile(profile, "sync private wallet state")?;
     let redactions = wallet.redactions();
+    let help = runner.run(
+        &wallet.wallet_binary,
+        &wallet.wallet_home,
+        LocalWalletInvocation::SyncPrivateHelp,
+        &redactions,
+    )?;
     let output = runner.run(
         &wallet.wallet_binary,
         &wallet.wallet_home,
-        LocalWalletInvocation::SyncPrivate,
+        LocalWalletInvocation::SyncPrivate {
+            confirmed: help.advertises("--yes"),
+        },
         &redactions,
     )?;
 
@@ -309,7 +442,7 @@ fn local_wallet_accounts_with_runner<R: LocalWalletRunner>(
     runner: &R,
     profile: Value,
 ) -> Result<LocalWalletAccountsReport> {
-    let wallet = resolve_local_wallet_accounts_profile(profile)?;
+    let wallet = resolve_local_wallet_profile(profile, "list wallet accounts")?;
     let redactions = wallet.redactions();
     let output = runner.run(
         &wallet.wallet_binary,
@@ -370,7 +503,7 @@ fn local_wallet_create_account_with_runner<R: LocalWalletRunner>(
 ) -> Result<LocalWalletCommandReport> {
     let privacy = normalized_wallet_account_privacy(privacy)?;
     let label = label.map(str::trim).filter(|value| !value.is_empty());
-    let wallet = resolve_local_wallet_create_profile(profile)?;
+    let wallet = resolve_local_wallet_profile(profile, "create wallet account")?;
     let mut args = vec!["account".to_owned(), "new".to_owned(), privacy.to_owned()];
     if let Some(label) = label {
         args.push("--label".to_owned());
@@ -450,24 +583,49 @@ fn local_wallet_send_transaction_with_runner<R: LocalWalletRunner>(
     let to_npk = request.to_npk.trim();
     let to_vpk = request.to_vpk.trim();
     let to_identifier = request.to_identifier.trim();
-    validate_wallet_send_recipient(to, to_keys, to_npk, to_vpk)?;
+    let to_initial_key = request.to_initial_key.trim();
+    validate_wallet_send_recipient(to, to_keys, to_npk, to_vpk, to_initial_key)?;
 
-    let wallet = resolve_local_wallet_send_profile(profile)?;
-    ensure_wallet_supports_submit_only(runner, &wallet)?;
+    let wallet = resolve_local_wallet_profile(profile, "send wallet transaction")?;
+    let help = runner.run(
+        &wallet.wallet_binary,
+        &wallet.wallet_home,
+        LocalWalletInvocation::SendHelp,
+        &wallet.redactions(),
+    )?;
+    let submit_only = help.advertises("--submit-only");
+    let supports_initial_key = help.advertises("--to-initial-key");
+    if !submit_only && !supports_initial_key {
+        bail!(
+            "wallet binary requires LEZ 0.4 transfer support or `auth-transfer send --submit-only`"
+        );
+    }
+    if !to_initial_key.is_empty() && !supports_initial_key {
+        bail!("this wallet does not support --to-initial-key");
+    }
+    if !to_identifier.is_empty() && !help.advertises("--to-identifier") {
+        bail!("this wallet does not support --to-identifier");
+    }
     let from = resolve_owned_public_wallet_sender(runner, &wallet, from)?;
-    let mut args = vec![
-        "auth-transfer".to_owned(),
-        "send".to_owned(),
-        "--submit-only".to_owned(),
+    let mut args = vec!["auth-transfer".to_owned(), "send".to_owned()];
+    if submit_only {
+        args.push("--submit-only".to_owned());
+    } else {
+        args.extend(["--fee-payer".to_owned(), from.clone()]);
+    }
+    args.extend([
         "--from".to_owned(),
         from.clone(),
         "--amount".to_owned(),
         amount.clone(),
-    ];
+    ]);
     let report_to = if !to.is_empty() {
         args.push("--to".to_owned());
         args.push(to.to_owned());
         Some(to.to_owned())
+    } else if !to_initial_key.is_empty() {
+        args.extend(["--to-initial-key".to_owned(), to_initial_key.to_owned()]);
+        Some("<recipient initial key>".to_owned())
     } else if !to_keys.is_empty() {
         args.push("--to-keys".to_owned());
         args.push(to_keys.to_owned());
@@ -498,6 +656,15 @@ fn local_wallet_send_transaction_with_runner<R: LocalWalletRunner>(
     let stdout = local_wallet_output_text(&output.stdout, &redactions);
     let stderr = local_wallet_output_text(&output.stderr, &redactions);
     let tx_hash = extract_wallet_tx_hash(&format!("{stdout}\n{stderr}"));
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.trim_start().starts_with("Transaction reverted:"))
+    {
+        bail!(
+            "wallet transaction {} reverted after inclusion. Its fee was charged",
+            tx_hash.as_deref().unwrap_or("(hash unavailable)")
+        );
+    }
 
     Ok(LocalWalletCommandReport {
         source: "local_wallet_cli".to_owned(),
@@ -523,32 +690,10 @@ fn local_wallet_send_transaction_with_runner<R: LocalWalletRunner>(
     })
 }
 
-fn ensure_wallet_supports_submit_only<R: LocalWalletRunner>(
+fn list_owned_wallet_accounts<R: LocalWalletRunner>(
     runner: &R,
     wallet: &profile::ResolvedLocalWalletProfile,
-) -> Result<()> {
-    let redactions = wallet.redactions();
-    let output = runner.run(
-        &wallet.wallet_binary,
-        &wallet.wallet_home,
-        LocalWalletInvocation::SubmitOnlySupport,
-        &redactions,
-    )?;
-    let stdout = local_wallet_output_text(&output.stdout, &redactions);
-    let stderr = local_wallet_output_text(&output.stderr, &redactions);
-    if format!("{stdout}\n{stderr}").contains("--submit-only") {
-        return Ok(());
-    }
-    bail!(
-        "wallet binary does not support non-blocking public transaction submission; install a wallet release with `auth-transfer send --submit-only`"
-    )
-}
-
-fn resolve_owned_public_wallet_sender<R: LocalWalletRunner>(
-    runner: &R,
-    wallet: &profile::ResolvedLocalWalletProfile,
-    requested_from: &str,
-) -> Result<String> {
+) -> Result<Vec<LocalWalletAccountRow>> {
     let redactions = wallet.redactions();
     let output = runner.run(
         &wallet.wallet_binary,
@@ -563,7 +708,15 @@ fn resolve_owned_public_wallet_sender<R: LocalWalletRunner>(
         );
     }
     let stdout = local_wallet_accounts_output_text(&output.stdout, &redactions);
-    let accounts = parse_local_wallet_accounts_output(&stdout);
+    Ok(parse_local_wallet_accounts_output(&stdout))
+}
+
+fn resolve_owned_public_wallet_sender<R: LocalWalletRunner>(
+    runner: &R,
+    wallet: &profile::ResolvedLocalWalletProfile,
+    requested_from: &str,
+) -> Result<String> {
+    let accounts = list_owned_wallet_accounts(runner, wallet)?;
     if let Some(account) = accounts
         .iter()
         .find(|account| account.privacy == "public" && account.typed_id == requested_from)
@@ -602,7 +755,7 @@ fn local_wallet_command_with_runner<R: LocalWalletRunner>(
     args: Vec<String>,
 ) -> Result<LocalWalletCommandReport> {
     let args = normalized_wallet_command_args(args)?;
-    let wallet = resolve_local_wallet_command_profile(profile)?;
+    let wallet = resolve_local_wallet_profile(profile, "run wallet command")?;
     let redactions = wallet.redactions();
     let output = runner.run(
         &wallet.wallet_binary,
@@ -784,6 +937,12 @@ fn local_wallet_profile_status_with_runner<R: LocalWalletRunner>(
         status = local_wallet_worst_status(status, "degraded");
         readiness.command_ready = false;
         readiness.accounts_ready = false;
+    } else if let Err(error) = profile::ensure_cli_storage(Path::new(&wallet_home)) {
+        details.push(error.to_string());
+        status = local_wallet_worst_status(status, "degraded");
+        readiness.command_ready = false;
+        readiness.accounts_ready = false;
+        readiness.instruction_submit_ready &= profile::wallet_password_available();
     } else if home_source == "profile" {
         details.push("wallet home configured".to_owned());
     } else {
@@ -878,13 +1037,15 @@ fn validate_wallet_send_recipient(
     to_keys: &str,
     to_npk: &str,
     to_vpk: &str,
+    to_initial_key: &str,
 ) -> Result<()> {
     let key_pair_present = !to_npk.is_empty() || !to_vpk.is_empty();
     let variants = usize::from(!to.is_empty())
         + usize::from(!to_keys.is_empty())
+        + usize::from(!to_initial_key.is_empty())
         + usize::from(key_pair_present);
     if variants != 1 {
-        bail!("provide exactly one recipient form: to, to_keys, or to_npk/to_vpk");
+        bail!("provide exactly one recipient form: to, to_initial_key, to_keys, or to_npk/to_vpk");
     }
     if key_pair_present && (to_npk.is_empty() || to_vpk.is_empty()) {
         bail!("to_npk and to_vpk are both required when using recipient keys");
@@ -978,7 +1139,19 @@ fn parse_local_wallet_accounts_output(text: &str) -> Vec<LocalWalletAccountRow> 
         let Some(row) = current.as_mut() else {
             continue;
         };
-        if trimmed.starts_with('{') {
+        if let Some((balance, nonce)) = trimmed
+            .strip_prefix("Balance ")
+            .and_then(|text| text.split_once(", nonce "))
+        {
+            if balance.parse::<u128>().is_ok() && nonce.parse::<u128>().is_ok() {
+                // Keep the full decimal precision when QML reads these u128 values.
+                row.state = "loaded".to_owned();
+                row.data = Some(json!({"balance": balance, "nonce": nonce}));
+            } else {
+                row.state = "error".to_owned();
+                push_wallet_account_detail(row, trimmed);
+            }
+        } else if trimmed.starts_with('{') {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(value) => {
                     row.state = "loaded".to_owned();
@@ -1639,7 +1812,7 @@ exit 12
                 bail!("unexpected wallet home: {wallet_home}");
             }
             match invocation {
-                LocalWalletInvocation::SubmitOnlySupport => {
+                LocalWalletInvocation::SendHelp => {
                     self.invocations.borrow_mut().push("submit-only support");
                     Ok(self.submit_only_output.clone())
                 }
@@ -1836,6 +2009,169 @@ Private/3oCG8gqdKLMegw4rRfyaMQvuPHpcASt7xwttsmnZLSkw
     }
 
     #[test]
+    fn account_listing_preserves_actor_balance_and_nonce_precision() -> Result<()> {
+        let rows = parse_local_wallet_accounts_output(&format!(
+            "Public/sender [primary]\n  Balance {}, nonce 9\nPrivate/recipient\n  Balance <malformed>, nonce 0\n",
+            u128::MAX
+        ));
+        let [sender, recipient] = rows.as_slice() else {
+            bail!("wallet did not report both accounts");
+        };
+        assert_eq!(sender.state, "loaded");
+        assert_eq!(
+            sender.data,
+            Some(json!({"balance": u128::MAX.to_string(), "nonce": "9"}))
+        );
+        assert_eq!(recipient.state, "error");
+        assert!(recipient.data.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn program_loader_requires_distinct_public_accounts_in_segment_order() -> Result<()> {
+        let id = |value| format!("Public/{}", lee::AccountId::new([value; 32]));
+        let mut deployment = Deployment {
+            header: id(1),
+            segments: vec![id(2), id(3)],
+            payer: Some(id(4)),
+            immutable: true,
+        };
+        let list = (1..=4).map(id).collect::<Vec<_>>().join("\n");
+        let owned = parse_local_wallet_accounts_output(&list);
+        assert_eq!(
+            deployment.arguments(2, &owned)?.1,
+            vec![
+                "--header".to_owned(),
+                id(1),
+                "--segments".to_owned(),
+                id(2),
+                id(3),
+                "--payer".to_owned(),
+                id(4),
+                "--immutable".to_owned()
+            ]
+        );
+        for (missing, role) in [
+            (1, "header"),
+            (2, "segment"),
+            (3, "segment"),
+            (4, "fee payer"),
+        ] {
+            let incomplete = parse_local_wallet_accounts_output(
+                &list.replace(&id(missing), &id(missing).replace("Public/", "Private/")),
+            );
+            let error = deployment
+                .arguments(2, &incomplete)
+                .err()
+                .context("deployment accepted an unowned signer")?;
+            assert!(error.to_string().contains(role));
+        }
+        assert!(deployment.arguments(1, &owned).is_err());
+        deployment.segments = vec![id(1), id(2)];
+        assert!(deployment.arguments(2, &owned).is_err());
+        deployment.segments = vec![id(2), id(2)];
+        assert!(deployment.arguments(2, &owned).is_err());
+        deployment.segments = vec![format!("Private/{}", "33".repeat(32))];
+        assert!(deployment.arguments(1, &owned).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn loader_receipt_uses_the_header_hash_only_after_all_segment_submissions() {
+        let segment = "11".repeat(32);
+        let header = "22".repeat(32);
+        let output = format!(
+            "Transaction hash is {segment}\nTransaction hash is {header}\nProgram deployed. Header account id: destination\n"
+        );
+        assert_eq!(
+            loader_header_tx_hash(output.as_bytes(), "destination", 1),
+            Some(header)
+        );
+        assert!(loader_header_tx_hash(output.as_bytes(), "other", 1).is_none());
+        assert!(loader_header_tx_hash(output.as_bytes(), "destination", 2).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn encrypted_wallet_cli_is_rejected_before_account_probe_or_mutation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let home = directory.path();
+        std::fs::write(home.join("wallet_config.json"), b"{}")?;
+        std::fs::write(
+            home.join("storage.json"),
+            br#"{"ciphertext":"secret-body"}"#,
+        )?;
+        let binary = home.join("wallet");
+        write_executable_script(
+            &binary,
+            br#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "wallet 0.4.1"; exit 0; fi
+touch "$LEE_WALLET_HOME_DIR/unexpected-call"
+exit 1
+"#,
+        )?;
+        let profile = json!({"wallet_home": home, "wallet_binary": binary});
+        let status = local_wallet_profile_status(profile.clone())?;
+        assert!(!status.readiness.command_ready && !status.readiness.accounts_ready);
+        assert!(status.detail.contains("encrypted wallet storage"));
+        assert!(!status.detail.contains("secret-body"));
+        let error = local_wallet_sync_private(profile)
+            .err()
+            .context("encrypted CLI wallet was opened")?;
+        assert!(error.to_string().contains("non-interactive wallet CLI"));
+        assert!(!home.join("unexpected-call").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_wallet_sync_and_native_transfer_use_lez_cli_contract() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let home = directory.path();
+        std::fs::write(home.join("wallet_config.json"), b"{}")?;
+        std::fs::write(home.join("storage.json"), b"{}")?;
+        let binary = home.join("wallet");
+        write_executable_script(
+            &binary,
+            br#"#!/bin/sh
+case "$*" in
+    "account sync-private --help") echo "-y, --yes" ;;
+    "account sync-private --yes") echo "Synced" ;;
+    "auth-transfer send --help") echo "--to-initial-key <KEY> --fee-payer <ACCOUNT>" ;;
+    "account list") echo "Public/owned [primary]" ;;
+    "auth-transfer send --fee-payer Public/owned --from Public/owned --amount 3 --to-initial-key key")
+        echo "Transaction hash is accepted"
+        echo "Transaction is included in block 9" ;;
+    "auth-transfer send --fee-payer Public/owned --from Public/owned --amount 3 --to Public/reverted")
+        echo "Transaction hash is reverted-tx"
+        echo "Transaction reverted: its fee was charged and nothing else applied" ;;
+    *) exit 7 ;;
+esac
+"#,
+        )?;
+        let profile = json!({"wallet_home":home, "wallet_binary":binary});
+        let sync = local_wallet_sync_private(profile.clone())?;
+        assert!(sync.stdout.contains("Synced"));
+        let send = local_wallet_send_transaction(
+            profile.clone(),
+            json!({
+                "from":"primary", "amount":"3", "toInitialKey":"key"
+            }),
+        )?;
+        assert_eq!(send.tx_hash.as_deref(), Some("accepted"));
+        let error = local_wallet_send_transaction(
+            profile,
+            json!({
+                "from":"primary", "amount":"3", "to":"Public/reverted"
+            }),
+        )
+        .err()
+        .context("reverted transaction was presented as successful")?;
+        assert!(error.to_string().contains("reverted-tx"));
+        Ok(())
+    }
+
+    #[test]
     fn local_wallet_deploy_program_requires_wallet_binary() {
         let error_text = match local_wallet_deploy_program(
             json!({
@@ -2014,7 +2350,7 @@ Private/3oCG8gqdKLMegw4rRfyaMQvuPHpcASt7xwttsmnZLSkw
     }
 
     #[test]
-    fn local_wallet_send_requires_submit_only_wallet_support() -> Result<()> {
+    fn local_wallet_send_rejects_unrecognised_wallet_support() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let wallet_home = directory.path().join("wallet-home");
         std::fs::create_dir(&wallet_home)?;
@@ -2059,7 +2395,7 @@ Private/3oCG8gqdKLMegw4rRfyaMQvuPHpcASt7xwttsmnZLSkw
 
         assert_eq!(
             format!("{error:#}"),
-            "wallet binary does not support non-blocking public transaction submission; install a wallet release with `auth-transfer send --submit-only`"
+            "wallet binary requires LEZ 0.4 transfer support or `auth-transfer send --submit-only`"
         );
         assert_eq!(runner.invocations.into_inner(), vec!["submit-only support"]);
         Ok(())
@@ -2067,11 +2403,13 @@ Private/3oCG8gqdKLMegw4rRfyaMQvuPHpcASt7xwttsmnZLSkw
 
     #[test]
     fn local_wallet_send_validation_requires_single_recipient_form() {
-        assert!(validate_wallet_send_recipient("Public/a", "", "", "").is_ok());
-        assert!(validate_wallet_send_recipient("", "/tmp/recipient.keys", "", "").is_ok());
-        assert!(validate_wallet_send_recipient("", "", "npk", "vpk").is_ok());
-        assert!(validate_wallet_send_recipient("", "", "npk", "").is_err());
-        assert!(validate_wallet_send_recipient("Public/a", "/tmp/recipient.keys", "", "").is_err());
+        assert!(validate_wallet_send_recipient("Public/a", "", "", "", "").is_ok());
+        assert!(validate_wallet_send_recipient("", "/tmp/recipient.keys", "", "", "").is_ok());
+        assert!(validate_wallet_send_recipient("", "", "npk", "vpk", "").is_ok());
+        assert!(validate_wallet_send_recipient("", "", "npk", "", "").is_err());
+        assert!(
+            validate_wallet_send_recipient("Public/a", "/tmp/recipient.keys", "", "", "").is_err()
+        );
     }
 
     #[test]

@@ -110,17 +110,25 @@ impl CliCommand {
             CliCommand::DecodeInstruction {
                 program_id,
                 words,
+                message_hex,
                 idl,
                 accounts,
-            } => Ok(CliInvocation::json(
-                "decodeInstruction",
-                json!([
-                    program_id,
-                    parse_words(&words)?,
-                    read_idl(&idl)?,
-                    parse_accounts(accounts.as_deref())?
-                ]),
-            )),
+            } => {
+                let payload = match (words, message_hex) {
+                    (Some(words), None) => json!(parse_words(&words)?),
+                    (None, Some(message)) => json!({"messageHex": message}),
+                    _ => bail!("provide exactly one of --words or --message-hex"),
+                };
+                Ok(CliInvocation::json(
+                    "decodeInstruction",
+                    json!([
+                        program_id,
+                        payload,
+                        read_idl(&idl)?,
+                        parse_accounts(accounts.as_deref())?
+                    ]),
+                ))
+            }
             CliCommand::DecodeEvent {
                 data_hex,
                 idl,
@@ -662,7 +670,8 @@ mod tests {
     fn decode_instruction_command_plans_runtime_decode_method() -> Result<()> {
         let invocation = CliCommand::DecodeInstruction {
             program_id: "program-1".to_owned(),
-            words: "1, 2 3".to_owned(),
+            words: Some("1, 2 3".to_owned()),
+            message_hex: None,
             idl: "{\"name\":\"Demo\"}".to_owned(),
             accounts: Some("acct-1, acct-2".to_owned()),
         }
@@ -680,6 +689,28 @@ mod tests {
                     "{\"name\":\"Demo\"}",
                     ["acct-1", "acct-2"]
                 ]),
+            "unexpected args: {}",
+            invocation.args
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_actor_message_preserves_leading_zeroes() -> Result<()> {
+        let invocation = CliCommand::DecodeInstruction {
+            program_id: "program-account".to_owned(),
+            words: None,
+            message_hex: Some("0001".to_owned()),
+            idl: "{}".to_owned(),
+            accounts: None,
+        }
+        .invocation()?;
+        ensure!(
+            invocation.method == "decodeInstruction",
+            "unexpected method"
+        );
+        ensure!(
+            invocation.args == json!(["program-account", {"messageHex": "0001"}, "{}", []]),
             "unexpected args: {}",
             invocation.args
         );

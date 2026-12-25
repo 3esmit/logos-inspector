@@ -21,26 +21,36 @@ WORKFLOWS = {
 }
 RELEASE_ACTION_SHA = "99b1c62a16172e0570b512762fb8138a6472b15c"
 ACTION_SHA = re.compile(r"^[0-9a-f]{40}$")
-FORK_INPUTS = {
+CORE_MODULE_INPUTS = {
     "blockchain_module": (
-        "3esmit/logos-blockchain-module",
-        "405e4d859fcc3cf71b962df06146dfee8358e3d0",
+        "logos-blockchain/logos-blockchain-module",
+        "58dbef1bf4d959d91d2ae4ded5f36bbf11360f50",
     ),
     "storage_module": (
-        "3esmit/logos-storage-module",
-        "eff57f02fb7c858f1a0a163cd8a4fa9c2f03c476",
+        "logos-co/logos-storage-module",
+        "ecea43aed02afd33c30b13779d22c5e3d18b3936",
     ),
     "delivery_module": (
-        "3esmit/logos-delivery-module",
-        "9287a3412976e4af171df66d0feeb4555179a60d",
+        "logos-co/logos-delivery-module",
+        "c35b100c7837d4ba4b4b324097fd28bbe70ac2ca",
     ),
     "lez_core": (
-        "3esmit/logos-execution-zone-module",
-        "3523af62f5146e9a4295c93550289a279ec18f62",
+        "logos-blockchain/logos-execution-zone-module",
+        "8f165ae2b9831b1737f938b5e74d373653bc10b9",
     ),
     "lez_indexer_module": (
-        "3esmit/lez-indexer-module",
-        "d3feb6bd19528c1b2b5922dc94a6ba2a1e2b488a",
+        "logos-blockchain/lez-indexer-module",
+        "55cf6c7f50fbb17c873f3e8822a0039a8b8f749c",
+    ),
+}
+MODULE_TOOLCHAIN_INPUTS = {
+    "logos-module-builder": (
+        "logos-co/logos-module-builder",
+        "c1572d8fab858151e2547c752a856dc96215c290",
+    ),
+    "logos-protocol": (
+        "logos-co/logos-protocol",
+        "9d59f5de526624b120d42f4c422a3d83c0b9d64f",
     ),
 }
 BUNDLER_INPUTS = {
@@ -56,6 +66,18 @@ BUNDLER_INPUTS = {
         "logos-co/nix-bundle-macos-app",
         "d6b0cc518e599ab7a52258bf3e1f8123c8a01d31",
     ),
+}
+
+PINNED_INPUTS = {**CORE_MODULE_INPUTS, **MODULE_TOOLCHAIN_INPUTS, **BUNDLER_INPUTS}
+INPUT_FOLLOWS = {
+    **{(name, "logos-module-builder"): "logos-module-builder" for name in CORE_MODULE_INPUTS},
+    ("lez_core", "blockchain_module"): "blockchain_module",
+    ("logos-module-builder", "logos-protocol"): "logos-protocol",
+    ("logos-protocol", "logos-nix"): "logos-module-builder/logos-nix",
+    ("logos-protocol", "nixpkgs"): "logos-module-builder/nixpkgs",
+    **{(name, "nixpkgs"): "nixpkgs" for name in BUNDLER_INPUTS},
+    ("nix-bundle-appimage", "nix-bundle-dir"): "nix-bundle-dir",
+    ("nix-bundle-macos-app", "nix-bundle-dir"): "nix-bundle-dir",
 }
 
 
@@ -176,27 +198,75 @@ def flake_bindings(tokens: Iterator[str]) -> dict[tuple[str, ...], str]:
     return bindings
 
 
-def flake_input(text: str, name: str) -> tuple[str, str] | None:
-    """Read a pin from this repository's literal root inputs attribute set.
-
-    This is a conservative static policy check, not a Nix evaluator. Computed
-    input expressions and unsupported declaration shapes fail closed. Stop at
-    the inputs boundary; outputs contain arbitrary Nix code unrelated to pins.
-    """
+def flake_inputs(text: str) -> dict[tuple[str, ...], str]:
+    """Read the literal root inputs and leave arbitrary output code to Nix."""
     try:
         tokens = flake_tokens(text)
         if next(tokens) != "{":
-            return None
+            return {}
         while (token := next(tokens)) != "}":
             path, values = flake_binding(tokens, token)
-            if path != ("inputs",):
-                continue
-            url = values.get((name, "url"), "")
-            match = re.fullmatch(r'"github:([^"?\\]+)\?rev=([0-9a-f]{40})"', url)
-            return (match.group(1), match.group(2)) if match else None
+            if path == ("inputs",):
+                return values
     except (StopIteration, ValueError, RecursionError):
-        return None
-    return None
+        return {}
+    return {}
+
+
+def flake_input(inputs: dict[tuple[str, ...], str], name: str) -> tuple[str, str] | None:
+    url = inputs.get((name, "url"), "")
+    match = re.fullmatch(r'"github:([^"?\\]+)\?rev=([0-9a-f]{40})"', url)
+    return (match.group(1), match.group(2)) if match else None
+
+
+def check_declared_flake_inputs(flake: str, errors: list[str]) -> None:
+    inputs = flake_inputs(flake)
+    for name, (repository, revision) in PINNED_INPUTS.items():
+        if inputs.get((name, "flake"), "true") != "true":
+            errors.append(f"flake input {name} must be a flake")
+        actual = flake_input(inputs, name)
+        if actual != (repository, revision):
+            errors.append(
+                f"flake input {name} must be github:{repository}?rev={revision}; found {actual}"
+            )
+    for (name, dependency), target in INPUT_FOLLOWS.items():
+        actual = inputs.get((name, "inputs", dependency, "follows"))
+        if actual != f'"{target}"':
+            errors.append(f"flake input {name}.{dependency} must follow {target}; found {actual}")
+
+
+def check_locked_flake_inputs(lock_text: str, errors: list[str]) -> None:
+    try:
+        lock = json.loads(lock_text)
+        nodes = lock["nodes"]
+        root_inputs = nodes[lock["root"]]["inputs"]
+        for name, (repository, revision) in PINNED_INPUTS.items():
+            node_name = root_inputs.get(name)
+            node = nodes.get(node_name, {}) if isinstance(node_name, str) else {}
+            owner, repo = repository.split("/", maxsplit=1)
+            if node.get("flake", True) is not True:
+                errors.append(f"flake lock {name} must be a flake")
+            expected = ("github", owner, repo, revision)
+            for field in ("original", "locked"):
+                source = node.get(field, {})
+                actual = tuple(source.get(key) for key in ("type", "owner", "repo", "rev"))
+                if source.get("host", "github.com") != "github.com":
+                    errors.append(f"flake lock {name}.{field} must use github.com")
+                if actual != expected:
+                    errors.append(
+                        f"flake lock {name}.{field} must identify "
+                        f"github:{repository}/{revision}; found {actual}"
+                    )
+        for (name, dependency), target in INPUT_FOLLOWS.items():
+            node_name = root_inputs.get(name)
+            node = nodes.get(node_name, {}) if isinstance(node_name, str) else {}
+            actual = node.get("inputs", {}).get(dependency)
+            if actual != target.split("/"):
+                errors.append(
+                    f"flake lock {name}.{dependency} must follow {target}; found {actual}"
+                )
+    except (AttributeError, KeyError, json.JSONDecodeError, TypeError) as error:
+        errors.append(f"failed to read root flake lock inputs: {error}")
 
 
 def run_check(command: list[str], label: str, errors: list[str]) -> None:
@@ -492,33 +562,8 @@ def main() -> int:
         errors.append("obsolete combined release artifact tool still exists")
 
     flake = read(ROOT / "flake.nix", errors)
-    expected_inputs = {**FORK_INPUTS, **BUNDLER_INPUTS}
-    for name, expected in expected_inputs.items():
-        actual = flake_input(flake, name)
-        if actual != expected:
-            errors.append(
-                f"flake input {name} must be github:{expected[0]}?rev={expected[1]}; "
-                f"found {actual}"
-            )
-    try:
-        flake_lock = json.loads((ROOT / "flake.lock").read_text(encoding="utf-8"))
-        root_node = flake_lock["nodes"][flake_lock["root"]]
-        root_inputs = root_node["inputs"]
-    except (KeyError, OSError, json.JSONDecodeError, TypeError) as error:
-        errors.append(f"failed to read root flake lock inputs: {error}")
-    else:
-        for name, (repository, revision) in expected_inputs.items():
-            node_name = root_inputs.get(name)
-            node = flake_lock["nodes"].get(node_name, {})
-            locked = node.get("locked", {})
-            owner, repo = repository.split("/", maxsplit=1)
-            actual = (locked.get("owner"), locked.get("repo"), locked.get("rev"))
-            expected = (owner, repo, revision)
-            if actual != expected:
-                errors.append(
-                    f"locked input {name} must resolve to "
-                    f"github:{repository}/{revision}; found {actual}"
-                )
+    check_declared_flake_inputs(flake, errors)
+    check_locked_flake_inputs(read(ROOT / "flake.lock", errors), errors)
     require(
         flake,
         (
@@ -616,7 +661,7 @@ def main() -> int:
             errors.append("UI metadata display_name must be `Logos Inspector`")
         if ui_metadata.get("dependencies") != ["logos_inspector"]:
             errors.append("UI dependency name must remain `logos_inspector`")
-        expected_core = list(FORK_INPUTS)
+        expected_core = list(CORE_MODULE_INPUTS)
         if core_metadata.get("dependencies") != expected_core:
             errors.append(f"core dependency names must be {expected_core}")
 

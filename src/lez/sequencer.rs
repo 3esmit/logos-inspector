@@ -101,20 +101,52 @@ pub async fn sequencer_commitment_proof(
     }
     let commitment = lee_core::Commitment::deserialize_reader(&mut bytes.as_slice())
         .context("commitment did not match the LEZ commitment layout")?;
-    let proof = with_sequencer_rpc_retry(endpoint, move |client| {
-        let commitment = commitment.clone();
-        async move { client.get_proof_for_commitment(commitment).await }
-    })
-    .await
-    .context("failed to fetch Sequencer commitment proof")?;
-    proof
-        .map(|(leaf_index, siblings)| {
-            Ok((
-                u64::try_from(leaf_index).context("commitment proof index exceeds u64")?,
-                siblings.into_iter().map(hex::encode).collect(),
-            ))
+    let (proofs, message_proofs, root) =
+        with_sequencer_rpc_retry(endpoint, move |client| async move {
+            client
+                .get_proofs_and_root(vec![commitment], Vec::new())
+                .await
         })
-        .transpose()
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<sequencer_service_rpc::ClientError>(),
+                Some(sequencer_service_rpc::ClientError::Call(rpc)) if rpc.code() == -32601
+            ) {
+                // Older servers return a path without the associated root.
+                // That response cannot meet the current verification contract.
+                return super::evidence_capability_error(
+                    "Sequencer does not expose commitment proofs with their root",
+                );
+            }
+            error.context("failed to fetch Sequencer commitment proof")
+        })?;
+    commitment_proof_from_response(&commitment, proofs, &message_proofs, root)
+}
+
+fn commitment_proof_from_response(
+    commitment: &lee_core::Commitment,
+    proofs: Vec<Option<lee_core::MembershipProof>>,
+    message_proofs: &[Option<lee_core::MembershipProof>],
+    root: lee_core::CommitmentSetDigest,
+) -> Result<Option<(u64, Vec<String>)>> {
+    if proofs.len() != 1 || !message_proofs.is_empty() {
+        return Err(super::evidence_protocol_error(
+            "Sequencer returned an invalid proof count",
+        ));
+    }
+    let Some((leaf_index, siblings)) = proofs.into_iter().next().flatten() else {
+        return Ok(None);
+    };
+    if lee_core::compute_digest_for_path(commitment, leaf_index, &siblings) != Ok(root) {
+        return Err(super::evidence_protocol_error(
+            "Sequencer commitment proof does not match its root",
+        ));
+    }
+    Ok(Some((
+        leaf_index,
+        siblings.into_iter().map(hex::encode).collect(),
+    )))
 }
 
 pub async fn sequencer_block(endpoint: &str, block_id: u64) -> Result<Option<BlockSummary>> {
@@ -180,8 +212,7 @@ pub async fn sequencer_transaction(
     endpoint: &str,
     tx_hash: &str,
 ) -> Result<Option<TransactionSummary>> {
-    let tx = fetch_sequencer_transaction(endpoint, tx_hash).await?;
-    Ok(tx.as_ref().map(summarize_transaction))
+    fetch_sequencer_transaction(endpoint, tx_hash).await
 }
 
 pub(crate) fn sequencer_client(endpoint: &str) -> Result<sequencer_service_rpc::SequencerClient> {
@@ -194,7 +225,7 @@ pub(crate) fn sequencer_client(endpoint: &str) -> Result<sequencer_service_rpc::
 async fn fetch_sequencer_transaction(
     endpoint: &str,
     tx_hash: &str,
-) -> Result<Option<LeeTransaction>> {
+) -> Result<Option<TransactionSummary>> {
     let hash = parse_hash(tx_hash, "transaction hash")?;
     let result =
         raw_json_rpc_optional_result(endpoint, "getTransaction", json!([hash.to_string()]))
@@ -206,43 +237,43 @@ async fn fetch_sequencer_transaction(
     verify_sequencer_transaction_hash(transaction, &hash).map(Some)
 }
 
-fn decode_sequencer_transaction_result(result: &Value) -> Result<Option<LeeTransaction>> {
+fn decode_sequencer_transaction_result(result: &Value) -> Result<Option<TransactionSummary>> {
     if result.is_null() {
         return Ok(None);
     }
-    let Some(tuple) = result.as_array() else {
-        return Err(super::evidence_protocol_error(
-            "Sequencer transaction response is malformed",
-        ));
+    // LEZ v0.2 returned the encoded transaction alone. Current SDKs
+    // require a block identifier, so only accept bare strings as legacy.
+    let (encoded, legacy_only) = match result {
+        Value::String(encoded) => (encoded.as_str(), true),
+        Value::Array(values)
+            if let [Value::String(encoded), block_id] = values.as_slice()
+                && block_id.is_u64() =>
+        {
+            (encoded.as_str(), false)
+        }
+        _ => {
+            return Err(super::evidence_protocol_error(
+                "Sequencer transaction response is malformed",
+            ));
+        }
     };
-    if tuple.len() != 2 {
-        return Err(super::evidence_protocol_error(
-            "Sequencer transaction response is malformed",
-        ));
-    }
-    let Some(encoded) = tuple.first().and_then(Value::as_str) else {
-        return Err(super::evidence_protocol_error(
-            "Sequencer transaction response is malformed",
-        ));
-    };
-    if tuple.get(1).and_then(Value::as_u64).is_none() {
-        return Err(super::evidence_protocol_error(
-            "Sequencer transaction response is malformed",
-        ));
-    }
     let bytes = BASE64_STANDARD.decode(encoded).map_err(|_| {
         super::evidence_protocol_error("Sequencer transaction response is not valid base64")
     })?;
-    LeeTransaction::try_from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| super::evidence_protocol_error("Sequencer transaction payload is malformed"))
+    if !legacy_only && let Ok(tx) = LeeTransaction::try_from_slice(&bytes) {
+        return Ok(Some(summarize_transaction(&tx)));
+    }
+    let legacy = super::legacy::Transaction::try_from_slice(&bytes).map_err(|_| {
+        super::evidence_protocol_error("Sequencer transaction payload is malformed")
+    })?;
+    legacy.summary().map(Some)
 }
 
 fn verify_sequencer_transaction_hash(
-    transaction: LeeTransaction,
+    transaction: TransactionSummary,
     expected_hash: &HashType,
-) -> Result<LeeTransaction> {
-    if transaction.hash() != *expected_hash {
+) -> Result<TransactionSummary> {
+    if transaction.hash != expected_hash.to_string() {
         return Err(super::evidence_protocol_error(
             "Sequencer transaction content hash does not match requested hash",
         ));
@@ -581,6 +612,35 @@ mod tests {
     }
 
     #[test]
+    fn batched_commitment_rpc_requires_one_proof_matching_the_returned_root() -> Result<()> {
+        let commitment = lee_core::Commitment::from_byte_array([11; 32]);
+        let path = vec![[5; 32]];
+        let root = lee_core::compute_digest_for_path(&commitment, 1, &path)?;
+        let proofs = vec![Some((1, path))];
+        let result = commitment_proof_from_response(&commitment, proofs.clone(), &[], root)?;
+        ensure!(result == Some((1, vec!["05".repeat(32)])));
+        ensure!(commitment_proof_from_response(&commitment, proofs, &[], [0; 32]).is_err());
+        ensure!(commitment_proof_from_response(&commitment, vec![None], &[None], root).is_err());
+        ensure!(commitment_proof_from_response(&commitment, vec![], &[], root).is_err());
+        ensure!(commitment_proof_from_response(&commitment, vec![None], &[], root)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sequencer_transaction_accepts_current_sdk_payload_and_checks_its_hash() -> Result<()> {
+        let tx = crate::lez::test_public_transaction();
+        let result = json!([tx, 42]);
+        let summary = decode_sequencer_transaction_result(&result)?
+            .ok_or_else(|| anyhow::anyhow!("missing transaction"))?;
+        ensure!(decode_sequencer_transaction_result(&json!(tx)).is_err());
+        let verified = verify_sequencer_transaction_hash(summary, &tx.hash())?;
+        ensure!(verified == summarize_transaction(&tx));
+        ensure!(verified.program_account_id == Some(lee::AccountId::new([2; 32]).to_string()));
+        ensure!(verified.account_ids == vec![lee::AccountId::new([1; 32]).to_string()]);
+        Ok(())
+    }
+
+    #[test]
     fn sequencer_transaction_wire_result_decodes_base64_payload() -> Result<()> {
         let result = json!([
             "ADGfvAVNdyB8uuwLMenMgT7KC0DTENcRLsSg/mQ5XGH8AwAAAC9MRVovQ2xvY2tQcm9ncmFtQWNjb3VudC8wMDAwMDAxL0xFWi9DbG9ja1Byb2dyYW1BY2NvdW50LzAwMDAwMTAvTEVaL0Nsb2NrUHJvZ3JhbUFjY291bnQvMDAwMDA1MAAAAAACAAAAFDfB5p8BAAAAAAAA",
@@ -589,9 +649,10 @@ mod tests {
 
         let transaction = decode_sequencer_transaction_result(&result)?
             .ok_or_else(|| anyhow::anyhow!("transaction unexpectedly missing"))?;
+        let encoded = result.get(0).context("missing legacy payload")?;
+        ensure!(decode_sequencer_transaction_result(encoded)?.as_ref() == Some(&transaction));
         ensure!(
-            hex::encode(transaction.hash())
-                == "307f0ee5f458c010b5288e7d261d02fca39ee35faaf70cd6e0f5354f2f3e7402",
+            transaction.hash == "307f0ee5f458c010b5288e7d261d02fca39ee35faaf70cd6e0f5354f2f3e7402",
             "decoded transaction hash did not match wire payload"
         );
         Ok(())

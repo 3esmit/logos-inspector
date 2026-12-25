@@ -111,13 +111,9 @@ public:
         callThread_.store(QThread::currentThread(), std::memory_order_release);
         callCount_.fetch_add(1, std::memory_order_relaxed);
 
-        if (moduleName_ == QLatin1String("storage_module")) {
-            if (method == QLatin1String("returnsNull")) {
-                return {};
-            }
-            if (method == QLatin1String("throws")) {
-                throw std::runtime_error("provider failure");
-            }
+        if (moduleName_ == QLatin1String("storage_module")
+            && method == QLatin1String("returnsNull")) {
+            return {};
         }
 
         if (moduleName_ == QLatin1String("delivery_module")
@@ -145,10 +141,6 @@ public:
             return {
                 QJsonObject {
                     { QStringLiteral("name"), QStringLiteral("returnsNull") },
-                    { QStringLiteral("isInvokable"), true },
-                },
-                QJsonObject {
-                    { QStringLiteral("name"), QStringLiteral("throws") },
                     { QStringLiteral("isInvokable"), true },
                 },
             };
@@ -453,19 +445,22 @@ void runComposedIntegration(QCoreApplication& application)
     REQUIRE(nullResponse.at("value").is_null());
     REQUIRE(storage.callThread() == application.thread());
 
+    // The local registry omits core_service. Supply its client credential so
+    // the call exercises target lookup and its canonical protocol error.
+    REQUIRE(lp_token_save("core_service", "composed-token-core-service") == LP_OK);
     const Json errorResponse = invokeModule(
         bridge,
         correlation,
-        "storage_module",
-        "throws",
+        "core_service",
+        "getStatus",
         Json::array());
     REQUIRE(!errorResponse.value("ok", true));
     const Json protocolError = parseJson(
         errorResponse.value("error", std::string {}),
         "nested protocol error JSON");
-    REQUIRE(protocolError.value("code", std::string {}) == "invoke_failed");
-    REQUIRE(protocolError.value("origin", std::string {}) == "storage_module");
-    REQUIRE(storage.callCount() == 2);
+    REQUIRE(protocolError.value("code", std::string {}) == "object_unavailable");
+    REQUIRE(protocolError.value("origin", std::string {}) == "core_service");
+    REQUIRE(storage.callCount() == 1);
     REQUIRE(storage.callThread() == application.thread());
 
     const std::string moduleOperation = startOperation(

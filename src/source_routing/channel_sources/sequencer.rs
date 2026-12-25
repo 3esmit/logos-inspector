@@ -160,7 +160,7 @@ impl<'a> SequencerAdapter<'a> {
     pub(crate) async fn current_account(
         self,
         account_id: &str,
-    ) -> ExecutionZoneReadResult<AccountReport> {
+    ) -> ExecutionZoneReadResult<Option<AccountReport>> {
         crate::lez::sequencer_account(self.endpoint, account_id)
             .await
             .map_err(map_read_error)

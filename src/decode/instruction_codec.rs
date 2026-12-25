@@ -31,6 +31,7 @@ pub(crate) enum DynamicValue {
     U64(u64),
     U128(u128),
     Str(String),
+    AccountId(AccountId),
     Tuple(Vec<DynamicValue>),
     Seq(Vec<DynamicValue>),
     None,
@@ -55,6 +56,7 @@ impl serde::Serialize for DynamicValue {
             Self::U64(value) => serializer.serialize_u64(*value),
             Self::U128(value) => serializer.serialize_u128(*value),
             Self::Str(value) => serializer.serialize_str(value),
+            Self::AccountId(value) => value.serialize(serializer),
             Self::Tuple(items) => {
                 use serde::ser::SerializeTuple as _;
                 let mut tuple = serializer.serialize_tuple(items.len())?;
@@ -75,6 +77,42 @@ impl serde::Serialize for DynamicValue {
             Self::Some(value) => serializer.serialize_some(value.as_ref()),
         }
     }
+}
+
+// Actor messages encode an enum discriminant and its fields. A fixed array or
+// tuple has no length prefix. A vector does, even when its elements are bytes.
+impl borsh::BorshSerialize for DynamicValue {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        match self {
+            Self::Bool(v) => v.serialize(writer),
+            Self::I8(v) => v.serialize(writer),
+            Self::I16(v) => v.serialize(writer),
+            Self::I32(v) => v.serialize(writer),
+            Self::I64(v) => v.serialize(writer),
+            Self::I128(v) => v.serialize(writer),
+            Self::U8(v) => v.serialize(writer),
+            Self::U16(v) => v.serialize(writer),
+            Self::U32(v) => v.serialize(writer),
+            Self::U64(v) => v.serialize(writer),
+            Self::U128(v) => v.serialize(writer),
+            Self::Str(v) => v.serialize(writer),
+            Self::AccountId(v) => v.serialize(writer),
+            Self::Tuple(values) => values.iter().try_for_each(|value| value.serialize(writer)),
+            Self::Seq(values) => values.serialize(writer),
+            Self::None => None::<Self>.serialize(writer),
+            Self::Some(value) => Some(value.as_ref()).serialize(writer),
+        }
+    }
+}
+
+pub(crate) fn borsh_message(variant_index: u32, fields: &[DynamicValue]) -> Result<Vec<u8>> {
+    let variant =
+        u8::try_from(variant_index).context("Borsh instruction index must fit in one byte")?;
+    let mut message = vec![variant];
+    for field in fields {
+        borsh::to_writer(&mut message, field)?;
+    }
+    Ok(message)
 }
 
 pub(crate) struct InstructionData<'a> {
@@ -292,8 +330,8 @@ fn parse_primitive(raw: &str, primitive: &str) -> Result<ParsedValue> {
             let account_id = parse_instruction_account_id(raw)?;
             let canonical = account_id.to_string();
             Ok(parsed_value(
-                canonical.clone(),
-                DynamicValue::Str(canonical),
+                canonical,
+                DynamicValue::AccountId(account_id),
                 Some(*account_id.value()),
             ))
         }
@@ -505,15 +543,8 @@ pub(crate) fn program_id_from_hex(value: &str) -> Result<ProgramId> {
         bail!("program id hex must be 32 bytes");
     }
     let mut program_id = [0_u32; 8];
-    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(
-            chunk
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("program id chunk must be 4 bytes"))?,
-        );
-        if let Some(slot) = program_id.get_mut(index) {
-            *slot = word;
-        }
+    for (slot, chunk) in program_id.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
     }
     Ok(program_id)
 }
@@ -724,4 +755,73 @@ fn read_words_signed(words: &[u32], offset: usize, count: usize) -> Result<i128>
 
 fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::decode_actor_message;
+    use anyhow::ensure;
+    use serde_json::json;
+
+    #[test]
+    fn actor_message_matches_sdk_borsh_layout() -> Result<()> {
+        let id = AccountId::new([7; 32]);
+        let owner = parse_typed_value(&id.to_string(), &json!({"option":"account_id"}))?;
+        let message = borsh_message(
+            0,
+            &[
+                owner.dynamic,
+                DynamicValue::Seq(vec![DynamicValue::U16(777)]),
+                DynamicValue::Tuple(vec![DynamicValue::U8(1), DynamicValue::U8(2)]),
+                DynamicValue::Str("café".to_owned()),
+                DynamicValue::U128(u128::MAX),
+            ],
+        )?;
+        let expected =
+            borsh::to_vec(&(0_u8, Some(id), vec![777_u16], [1_u8, 2], "café", u128::MAX))?;
+        ensure!(message == expected);
+
+        let idl =
+            json!({"instructions":[{"name":"update","accounts":[{"name":"authority"}],"args":[
+                {"name":"owner","type":{"option":"account_id"}},
+                {"name":"values","type":{"vec":"u16"}},
+                {"name":"pair","type":{"array":["u8",2]}},
+                {"name":"name","type":"String"},
+                {"name":"amount","type":"u128"}
+            ]}]})
+            .to_string();
+        let decoded = decode_actor_message(&idl, "program", &expected, &[id.to_string()])?;
+        ensure!(decoded.accounts.first().context("missing account")?.path == "account_0");
+        ensure!(
+            decoded.decode_error.is_none(),
+            "actor message failed to decode: {:?}",
+            decoded.decode_error
+        );
+        ensure!(decoded.instruction == "update");
+        ensure!(decoded.args.first().context("missing owner")?.value == id.to_string());
+        ensure!(decoded.args.last().context("missing amount")?.value == u128::MAX.to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn actor_message_rejects_ambiguous_or_invalid_bytes() -> Result<()> {
+        let idl = r#"{"instructions":[{"name":"toggle","args":[{"name":"on","type":"bool"}]}]}"#;
+        ensure!(
+            borsh_message(256, &[]).is_err(),
+            "accepted a variant index larger than u8"
+        );
+        ensure!(
+            decode_actor_message(idl, "program", &[], &[]).is_err(),
+            "accepted an empty message"
+        );
+        for bytes in [&[0_u8][..], &[0, 2], &[0, 1, 1]] {
+            let decoded = decode_actor_message(idl, "program", bytes, &[])?;
+            ensure!(
+                decoded.decode_error.is_some(),
+                "accepted invalid actor message {bytes:?}"
+            );
+        }
+        Ok(())
+    }
 }

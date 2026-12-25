@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail};
 use lee::AccountId;
-use lee_core::program::ProgramId;
+use lee_core::program::PdaSeed;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -17,7 +17,7 @@ use super::{
 pub(super) fn resolve_accounts(
     instruction: &Value,
     request: &LocalWalletInstructionRequest,
-    program_id: &ProgramId,
+    program: &AccountId,
     parsed_args: &BTreeMap<String, ParsedValue>,
 ) -> Result<Vec<PreparedAccount>> {
     let idl_accounts = instruction
@@ -57,7 +57,7 @@ pub(super) fn resolve_accounts(
                         privacy,
                         signer,
                         rest: true,
-                        pda: false,
+                        pda: None,
                     });
                 }
             }
@@ -74,7 +74,7 @@ pub(super) fn resolve_accounts(
             privacy,
             signer,
             rest: false,
-            pda: false,
+            pda: None,
         });
     }
 
@@ -94,8 +94,9 @@ pub(super) fn resolve_accounts(
         if pda.get("private").and_then(Value::as_bool) == Some(true) {
             bail!("private PDA accounts are not supported by direct Inspector interaction");
         }
-        let account_id = compute_pda(pda, program_id, &account_map, parsed_args)
+        let seed = compute_pda_seed(pda, &account_map, parsed_args)
             .with_context(|| format!("failed to compute PDA `{name}`"))?;
+        let account_id = AccountId::for_public_pda(program, &seed);
         account_map.insert(name.to_owned(), account_id);
         resolved.push(PreparedAccount {
             name: name.to_owned(),
@@ -103,10 +104,29 @@ pub(super) fn resolve_accounts(
             privacy: AccountPrivacy::Public,
             signer: account.get("signer").and_then(Value::as_bool) == Some(true),
             rest: false,
-            pda: true,
+            pda: Some(seed),
         });
     }
 
+    if !request.program_account_id.trim().is_empty() {
+        // PDA resolution comes last, but actor calls choose their default root in IDL order.
+        let order: BTreeMap<_, _> = idl_accounts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| Some((row.get("name")?.as_str()?, index)))
+            .collect();
+        resolved.sort_by_key(|account| {
+            let name = if account.rest {
+                account
+                    .name
+                    .rsplit_once('[')
+                    .map_or(account.name.as_str(), |(name, _)| name)
+            } else {
+                &account.name
+            };
+            order.get(name).copied()
+        });
+    }
     Ok(resolved)
 }
 
@@ -149,12 +169,11 @@ fn account_has_pda(account: &Value) -> bool {
     account.get("pda").is_some()
 }
 
-fn compute_pda(
+fn compute_pda_seed(
     pda: &Value,
-    program_id: &ProgramId,
     account_map: &BTreeMap<String, AccountId>,
     parsed_args: &BTreeMap<String, ParsedValue>,
-) -> Result<AccountId> {
+) -> Result<PdaSeed> {
     let seeds = pda
         .get("seeds")
         .and_then(Value::as_array)
@@ -177,10 +196,7 @@ fn compute_pda(
         }
         hasher.finalize().into()
     };
-    Ok(AccountId::for_public_pda(
-        program_id,
-        &lee_core::program::PdaSeed::new(combined),
-    ))
+    Ok(PdaSeed::new(combined))
 }
 
 fn resolve_seed(

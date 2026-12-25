@@ -1499,7 +1499,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
 
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;

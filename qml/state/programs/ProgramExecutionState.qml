@@ -48,7 +48,7 @@ QtObject {
 
     signal idlInstructionSubmitted(var response, var backendTarget)
 
-    function deployProgramBinary(programPath) {
+    function deployProgramBinary(programPath, deployment) {
         const path = String(programPath || "").trim()
         if (busy()) {
             setResult(qsTr("Program deploy"), qsTr("Another inspection is already running."), true, null)
@@ -68,8 +68,12 @@ QtObject {
             return null
         }
 
+        const profile = frozenValue(walletProfile())
+        if (deployment) {
+            profile.deployment = frozenValue(deployment)
+        }
         setBusy(true)
-        return request("localWalletDeployProgram", [walletProfile(), path, ConfirmationPolicy.token("wallet-deploy-program")], qsTr("Program deploy"), true, function (response) {
+        return request("localWalletDeployProgram", [profile, path, ConfirmationPolicy.token("wallet-deploy-program")], qsTr("Program deploy"), true, function (response) {
             setBusy(false)
             const detail = response.ok
                 ? deployProgramOperationDetail(response.value)
@@ -499,7 +503,15 @@ QtObject {
         const entryProgramId = String(entry.programIdHex || "").trim().toLowerCase()
         const requestProgramId = String(request.programIdHex || "").trim().toLowerCase()
         const idlJson = String(request.idlJson || "")
-        const words = normalizedInstructionWords(report.instruction_words)
+        const payload = ProgramOperationDetails.receiptPayload(report.instruction_words,
+            report.message_hex, report.program_account_id)
+        const preview = confirmed.preview || ({})
+        if (payload && payload.messageHex && (payload.messageHex !== preview.message_hex
+                || payload.programAccountId !== preview.program_account_id
+                || report.root_account !== preview.root_account
+                || report.fee_payer !== preview.fee_payer)) {
+            return null
+        }
         const accountIds = normalizedReceiptAccountIds(report.accounts)
         if (String(report.status || "") !== "submitted"
                 || String(report.mode || "") !== "private"
@@ -507,11 +519,11 @@ QtObject {
                 || entryProgramId.length === 0 || requestProgramId.length === 0
                 || entryProgramId !== programId || requestProgramId !== programId
                 || String(entry.key || "").length === 0 || idlJson.length === 0
-                || words.length === 0 || accountIds === null
+                || !payload || accountIds === null
                 || !receiptTargetMatchesContext(backendTarget, context)) {
             return null
         }
-        return frozenValue({
+        return frozenValue(Object.assign({
             txHash: transactionId,
             mode: "private",
             target: backendTarget,
@@ -519,10 +531,9 @@ QtObject {
             idlKey: String(entry.key),
             idlJson: idlJson,
             programIdHex: programId,
-            instructionWords: words,
             accountIds: accountIds,
             privateSyncPending: report.private_sync_pending === true
-        })
+        }, payload))
     }
 
     function receiptTargetMatchesContext(target, context) {
@@ -552,22 +563,6 @@ QtObject {
                 + ":" + String(value.parent_id || "")
         }
         return JSON.stringify(value)
-    }
-
-    function normalizedInstructionWords(value) {
-        if (!Array.isArray(value) || value.length === 0) {
-            return []
-        }
-        const words = []
-        for (let index = 0; index < value.length; ++index) {
-            const word = Number(value[index])
-            if (!Number.isFinite(word) || word < 0 || word > 4294967295
-                    || Math.floor(word) !== word) {
-                return []
-            }
-            words.push(word)
-        }
-        return words
     }
 
     function normalizedReceiptAccountIds(value) {

@@ -499,6 +499,31 @@ TestCase {
         compare(execution.idlInstructionReceiptTraceInput, null)
     }
 
+    function test_actor_receipt_requires_valid_bytes_matching_the_confirmed_deployment() {
+        const request = instructionRequest("1")
+        request.programAccountId = "Public/header"
+        const preview = { program_account_id: "header", root_account: "sender", message_hex: "00af" }
+        const confirmation = { request: request, preview: preview, entry: entry("Token"),
+            target: { context: gateway.contextValue } }
+        const report = Object.assign(privateSubmitValue("ab".repeat(32), "seq-a"), preview)
+        const trace = () => execution.privateReceiptTraceInput(confirmation, report, report.target)
+        compare(trace(), null)
+        delete report.instruction_words
+        compare(trace().messageHex, "00af")
+        compare(trace().programAccountId, "header")
+        compare(trace().programIdHex, request.programIdHex)
+        report.program_account_id = "other"
+        compare(trace(), null)
+        report.program_account_id = "header"
+        report.message_hex = "00ff"
+        compare(trace(), null)
+        for (const malformed of ["", "0", "0x01", "GG", "00 0", 99, null]) {
+            report.message_hex = malformed
+            preview.message_hex = malformed
+            compare(trace(), null)
+        }
+    }
+
     function test_full_context_change_invalidates_preview_and_confirmation() {
         preparePreview("1", targetDisplay("seq-a"))
         verify(execution.beginIdlInstructionConfirmation())

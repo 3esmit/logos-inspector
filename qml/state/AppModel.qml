@@ -601,6 +601,7 @@ QtObject {
     property alias walletSendToKeys: walletState.sendToKeys
     property alias walletSendToNpk: walletState.sendToNpk
     property alias walletSendToVpk: walletState.sendToVpk
+    property alias walletSendToInitialKey: walletState.sendToInitialKey
     property alias walletSendToIdentifier: walletState.sendToIdentifier
     property alias walletSendAmount: walletState.sendAmount
     property alias walletAdvancedCommand: walletState.advancedCommand
@@ -1583,7 +1584,7 @@ QtObject {
 
     function walletCommandOperationDetail(value) { return wallet.commandOperationDetail(value) }
 
-    function deployProgramBinary(programPath) { return programExecution.deployProgramBinary(programPath) }
+    function deployProgramBinary(programPath, deployment) { return programExecution.deployProgramBinary(programPath, deployment) }
 
     function deployProgramOperationDetail(value) { return programExecution.deployProgramOperationDetail(value) }
 

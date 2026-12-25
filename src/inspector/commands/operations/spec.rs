@@ -174,6 +174,11 @@ impl OperationDefinition {
         }
     }
 
+    pub(super) const fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
     pub(super) const fn with_context_inputs(
         mut self,
         affected_context_fields: &'static [AffectedContextField],
@@ -577,6 +582,11 @@ mod tests {
                 OperationClass::Destructive
                 | OperationClass::Lifecycle
                 | OperationClass::Mutating => MUTATING_OPERATION_DEADLINE,
+                OperationClass::SigningSubmission
+                    if *method == OperationMethod::LocalWalletDeployProgram =>
+                {
+                    Duration::from_secs(22 * 60)
+                }
                 OperationClass::SigningSubmission => SIGNING_OPERATION_DEADLINE,
             };
             if definition.deadline() != expected {

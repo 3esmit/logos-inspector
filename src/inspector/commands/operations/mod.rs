@@ -597,7 +597,7 @@ impl RuntimeOperationInterface {
 mod tests {
     use std::sync::Mutex;
 
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
     use serde_json::json;
 
     use super::*;

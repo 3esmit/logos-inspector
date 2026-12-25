@@ -7,6 +7,7 @@ use crate::{
     inspection::ZoneSourceRole,
     lez::{IndexerBlockReport, ProgramIdEntry, TransactionSummary},
     modules::logos_core::{ModuleTransportKind, SharedModuleTransport},
+    source_routing::channel_sources::ChannelSourceTarget,
 };
 
 use super::{
@@ -886,7 +887,24 @@ impl ZoneL2Router {
         } else {
             selected_source(&zone, required_role)?.ok_or_else(source_unconfigured)?
         };
+        let module_indexer = matches!(source.target, ChannelSourceTarget::Module { .. })
+            && required_role == ZoneSourceRole::Indexer;
         let (value, attempt, warning) = match &request.query.snapshot {
+            ZoneL2AccountSnapshot::Historical { .. } if module_indexer => {
+                return Err(source_failure_with_policy(
+                    &source,
+                    L2SourceError::capability(),
+                    policy,
+                ));
+            }
+            // The official indexer module only exposes getAccount. Bracket
+            // it with two head reads, never cache it as historical evidence.
+            ZoneL2AccountSnapshot::Finalized if module_indexer => {
+                let read = self
+                    .read_current_account(source, &account_id, policy)
+                    .await?;
+                (read.value, read.attempt, read.warning)
+            }
             ZoneL2AccountSnapshot::Finalized => {
                 let read = self
                     .read_indexer_account(
@@ -922,9 +940,9 @@ impl ZoneL2Router {
             }
             ZoneL2AccountSnapshot::Provisional => {
                 let read = self
-                    .read_provisional_account(source, &account_id, policy)
+                    .read_current_account(source, &account_id, policy)
                     .await?;
-                (Some(read.value), read.attempt, read.warning)
+                (read.value, read.attempt, read.warning)
             }
         };
         let mut report = L2ReadReport::new(
@@ -987,25 +1005,24 @@ impl ZoneL2Router {
                 .await
                 .map_err(|error| source_failure_with_policy(&source, error, policy))?,
         };
+        let not_found = || IndexerAccountRead {
+            value: None,
+            attempt: account_attempt(&source, false),
+        };
         let Some(block) = block else {
-            return Ok(IndexerAccountRead {
-                value: None,
-                attempt: route_attempt(
-                    &source,
-                    L2RouteAttemptOutcome::NotFound,
-                    L2RouteContribution::None,
-                    L2Retrieval::Live,
-                ),
-            });
+            return Ok(not_found());
         };
         let anchor = L2BlockAnchor {
             block_id: block.summary.block_id,
             block_hash: block.summary.block_hash,
         };
-        let account = self
+        let Some(account) = self
             .indexer_account_at_block(source.clone(), account_id.to_owned(), anchor.block_id)
             .await
-            .map_err(|error| source_failure_with_policy(&source, error, policy))?;
+            .map_err(|error| source_failure_with_policy(&source, error, policy))?
+        else {
+            return Ok(not_found());
+        };
         if cacheable {
             self.lock_state()?.cache.insert_historical_account(
                 scope,
@@ -1030,25 +1047,26 @@ impl ZoneL2Router {
         })
     }
 
-    async fn read_provisional_account(
+    async fn read_current_account(
         &self,
         source: L2SourceDescriptor,
         account_id: &str,
         policy: L2RoutePolicy,
-    ) -> Result<ProvisionalAccountRead, L2ReadFailure> {
+    ) -> Result<CurrentAccountRead, L2ReadFailure> {
         let first = self
-            .provisional_account_attempt(&source, account_id, policy)
+            .current_account_attempt(&source, account_id, policy)
             .await?;
         let observation = if first.before == first.after {
             first
         } else {
-            self.provisional_account_attempt(&source, account_id, policy)
+            self.current_account_attempt(&source, account_id, policy)
                 .await?
         };
         let exact = observation.before == observation.after;
-        Ok(ProvisionalAccountRead {
-            value: L2AccountSnapshotData {
-                account: observation.account,
+        Ok(CurrentAccountRead {
+            attempt: account_attempt(&source, observation.account.is_some()),
+            value: observation.account.map(|account| L2AccountSnapshotData {
+                account,
                 anchor: observation.before,
                 after_anchor: (!exact).then_some(observation.after).flatten(),
                 anchor_state: if exact {
@@ -1057,27 +1075,27 @@ impl ZoneL2Router {
                     L2AccountAnchorState::Moving
                 },
                 source: source_observation(&source, L2Retrieval::Live),
-            },
-            attempt: route_attempt(
-                &source,
-                L2RouteAttemptOutcome::Returned,
-                L2RouteContribution::Payload,
-                L2Retrieval::Live,
-            ),
+            }),
             warning: (!exact).then(|| L2ReadWarning {
                 code: L2ReadErrorCode::SourceUnavailable,
                 recovery: L2RecoveryAction::Retry,
-                message: "Sequencer head moved while account state was read".to_owned(),
+                message: match source.role {
+                    ZoneSourceRole::Sequencer => {
+                        "Sequencer head moved while account state was read"
+                    }
+                    ZoneSourceRole::Indexer => "Indexer head moved while account state was read",
+                }
+                .to_owned(),
             }),
         })
     }
 
-    async fn provisional_account_attempt(
+    async fn current_account_attempt(
         &self,
         source: &L2SourceDescriptor,
         account_id: &str,
         policy: L2RoutePolicy,
-    ) -> Result<ProvisionalAccountObservation, L2ReadFailure> {
+    ) -> Result<CurrentAccountObservation, L2ReadFailure> {
         let before = self
             .source_head(source.clone())
             .await
@@ -1086,10 +1104,20 @@ impl ZoneL2Router {
             .ok_or_else(|| {
                 source_failure_with_policy(source, L2SourceError::protocol_error(), policy)
             })?;
-        let account = self
-            .sequencer_current_account(source.clone(), account_id.to_owned())
-            .await
-            .map_err(|error| source_failure_with_policy(source, error, policy))?;
+        let account = match source.role {
+            ZoneSourceRole::Sequencer => {
+                self.sequencer_current_account(source.clone(), account_id.to_owned())
+                    .await
+            }
+            ZoneSourceRole::Indexer => {
+                let parsed = IndexerL2Source::parse(source.clone())
+                    .map_err(|error| source_failure_with_policy(source, error, policy))?;
+                self.indexer
+                    .current_account(parsed, account_id.to_owned())
+                    .await
+            }
+        }
+        .map_err(|error| source_failure_with_policy(source, error, policy))?;
         let after = self
             .source_head(source.clone())
             .await
@@ -1098,7 +1126,7 @@ impl ZoneL2Router {
             .ok_or_else(|| {
                 source_failure_with_policy(source, L2SourceError::protocol_error(), policy)
             })?;
-        Ok(ProvisionalAccountObservation {
+        Ok(CurrentAccountObservation {
             account,
             before: Some(before),
             after: Some(after),
@@ -1481,7 +1509,7 @@ impl ZoneL2Router {
         &self,
         source: L2SourceDescriptor,
         account_id: String,
-    ) -> Result<L2AccountValue, L2SourceError> {
+    ) -> Result<Option<L2AccountValue>, L2SourceError> {
         self.sequencer
             .current_account(SequencerL2Source::parse(source)?, account_id)
             .await
@@ -1492,7 +1520,7 @@ impl ZoneL2Router {
         source: L2SourceDescriptor,
         account_id: String,
         block_id: u64,
-    ) -> Result<L2AccountValue, L2SourceError> {
+    ) -> Result<Option<L2AccountValue>, L2SourceError> {
         self.indexer
             .account_at_block(IndexerL2Source::parse(source)?, account_id, block_id)
             .await
@@ -1703,15 +1731,15 @@ struct IndexerAccountRead {
 }
 
 #[derive(Debug)]
-struct ProvisionalAccountRead {
-    value: L2AccountSnapshotData,
+struct CurrentAccountRead {
+    value: Option<L2AccountSnapshotData>,
     attempt: L2RouteAttempt,
     warning: Option<L2ReadWarning>,
 }
 
 #[derive(Debug)]
-struct ProvisionalAccountObservation {
-    account: super::L2AccountValue,
+struct CurrentAccountObservation {
+    account: Option<L2AccountValue>,
     before: Option<L2BlockAnchor>,
     after: Option<L2BlockAnchor>,
 }
@@ -1945,6 +1973,7 @@ fn transaction_trace_value(
     let transaction_program_id = transaction
         .program_id_hex
         .as_deref()
+        .or(transaction.program_account_id.as_deref())
         .ok_or_else(|| {
             L2ReadFailure::new(
                 L2ReadErrorCode::InvalidRequest,
@@ -2351,6 +2380,18 @@ fn route_from_contributors(results: &[ContributorResult], policy: L2RoutePolicy)
             .map(|result| result.attempt.clone())
             .collect(),
     }
+}
+
+fn account_attempt(source: &L2SourceDescriptor, found: bool) -> L2RouteAttempt {
+    let (outcome, contribution) = if found {
+        (
+            L2RouteAttemptOutcome::Returned,
+            L2RouteContribution::Payload,
+        )
+    } else {
+        (L2RouteAttemptOutcome::NotFound, L2RouteContribution::None)
+    };
+    route_attempt(source, outcome, contribution, L2Retrieval::Live)
 }
 
 fn route_attempt(

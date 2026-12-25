@@ -277,6 +277,7 @@ TestCase {
         model.walletSendToKeys = ""
         model.walletSendToNpk = ""
         model.walletSendToVpk = ""
+        model.walletSendToInitialKey = ""
         model.walletSendToIdentifier = ""
         model.walletSendAmount = ""
         model.walletAdvancedCommand = ""
@@ -5871,7 +5872,17 @@ TestCase {
         verify(!model.shell.resultIsError)
     }
 
-    function test_deploy_program_binary_uses_wallet_confirmation_and_logs_execution_operation() {
+    function test_deploy_program_binary_uses_wallet_confirmation_and_logs_execution_operation_data() {
+        return [
+            { tag: "legacy" },
+            { tag: "loader", deployment: {
+                header: "Public/header", segments: ["Public/one", "Public/two"],
+                payer: "Public/payer", immutable: true
+            } }
+        ]
+    }
+
+    function test_deploy_program_binary_uses_wallet_confirmation_and_logs_execution_operation(data) {
         configureReadyWallet()
         fakeHost.responses = {
             localWalletDeployProgram: {
@@ -5887,7 +5898,11 @@ TestCase {
             }
         }
 
-        model.deployProgramBinary("/tmp/program.bin")
+        if (data.deployment) {
+            model.deployProgramBinary("/tmp/program.bin", data.deployment)
+        } else {
+            model.deployProgramBinary("/tmp/program.bin")
+        }
 
         tryVerify(function () {
             return fakeHost.calls.some(function (call) {
@@ -5900,6 +5915,7 @@ TestCase {
         compare(deployCalls.length, 1)
         compare(deployCalls[0].args[0].wallet_binary, "/usr/bin/lee-wallet")
         compare(deployCalls[0].args[0].wallet_home, "/tmp/wallet-home")
+        compare(deployCalls[0].args[0].deployment, data.deployment)
         compare(deployCalls[0].args[1], "/tmp/program.bin")
         compare(deployCalls[0].args[2], "confirm-deploy-program")
         compare(model.localWalletOperations.length, 0)

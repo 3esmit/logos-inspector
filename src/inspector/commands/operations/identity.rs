@@ -67,7 +67,7 @@ impl EventCursor {
 
 pub(super) fn allocate_sequence(counter: &AtomicU64) -> Result<u64> {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .map_err(|_| anyhow::anyhow!("runtime operation id space is exhausted"))

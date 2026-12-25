@@ -199,7 +199,11 @@ pub(crate) fn decode_borsh_type(
 
 fn decode_borsh_primitive(ty: &str, bytes: &[u8], offset: usize) -> Result<DecodedValue> {
     let (value, consumed) = match ty {
-        "bool" => (Value::Bool(byte_at(bytes, offset)? != 0), 1),
+        "bool" => match byte_at(bytes, offset)? {
+            0 => (Value::Bool(false), 1),
+            1 => (Value::Bool(true), 1),
+            other => bail!("invalid Borsh bool tag {other}"),
+        },
         "u8" => (Value::String(byte_at(bytes, offset)?.to_string()), 1),
         "i8" => {
             let value = i8::from_le_bytes([byte_at(bytes, offset)?]);
@@ -245,7 +249,7 @@ fn decode_borsh_primitive(ty: &str, bytes: &[u8], offset: usize) -> Result<Decod
             Value::String(hex::encode(bytes_range(bytes, offset, 32)?)),
             32,
         ),
-        "string" => {
+        "string" | "String" => {
             let len = read_le_unsigned(bytes, offset, 4)?;
             let len = usize::try_from(len).context("string length does not fit usize")?;
             let value = std::str::from_utf8(bytes_range(bytes, offset + 4, len)?)

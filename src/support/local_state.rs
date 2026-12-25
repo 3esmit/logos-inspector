@@ -198,7 +198,7 @@ impl LocalStateCommitCancellation {
     pub(crate) fn request(&self) {
         let _previous = self
             .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
                 LOCAL_STATE_CANCELLATION_OPEN => Some(LOCAL_STATE_CANCELLATION_REQUESTED),
                 LOCAL_STATE_CANCELLATION_DURABLE => Some(LOCAL_STATE_CANCELLATION_DEFERRED),
                 LOCAL_STATE_CANCELLATION_REQUESTED | LOCAL_STATE_CANCELLATION_DEFERRED => None,

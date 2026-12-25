@@ -2590,7 +2590,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
 
     #[cfg(unix)]
     use super::super::process::{process_group_is_alive, process_is_alive};

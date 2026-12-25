@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::{
     borsh::{DecodedValue, decode_borsh_shape, decode_borsh_type, parse_hex_bytes},
     idl_type::idl_type_label,
-    instruction_codec::decode_instruction_type,
+    instruction_codec::{InstructionDecoded, decode_instruction_type},
     instruction_variant::InstructionVariantMap,
 };
 use crate::value_to_string;
@@ -181,10 +181,46 @@ pub fn decode_instruction_words_with_idl(
     instruction_words: &[u32],
     account_ids: &[String],
 ) -> Result<InstructionDecodeReport> {
+    decode_instruction(
+        idl_json,
+        program_id,
+        InstructionPayload::Words(instruction_words),
+        account_ids,
+    )
+}
+
+pub(crate) fn decode_actor_message(
+    idl_json: &str,
+    program_account: &str,
+    message: &[u8],
+    account_ids: &[String],
+) -> Result<InstructionDecodeReport> {
+    decode_instruction(
+        idl_json,
+        program_account,
+        InstructionPayload::Borsh(message),
+        account_ids,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum InstructionPayload<'a> {
+    Words(&'a [u32]),
+    Borsh(&'a [u8]),
+}
+
+fn decode_instruction(
+    idl_json: &str,
+    program_id: &str,
+    payload: InstructionPayload<'_>,
+    account_ids: &[String],
+) -> Result<InstructionDecodeReport> {
     let idl: Value = serde_json::from_str(idl_json).context("failed to parse IDL JSON")?;
-    let variant_index = *instruction_words
-        .first()
-        .context("instruction data is empty")?;
+    let variant_index = match payload {
+        InstructionPayload::Words(words) => words.first().copied(),
+        InstructionPayload::Borsh(bytes) => bytes.first().copied().map(u32::from),
+    }
+    .context("instruction data is empty")?;
     let variants = InstructionVariantMap::from_idl(&idl)?;
     let instruction = variants.instruction_for_variant(variant_index)?;
     let instruction_name = instruction
@@ -193,31 +229,47 @@ pub fn decode_instruction_words_with_idl(
         .unwrap_or("unknown")
         .to_owned();
 
-    let mut accounts = Vec::new();
-    for (index, account) in instruction
-        .get("accounts")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let path = account
-            .get("name")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("account_{index}"));
-        let value = account_ids
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| "-".to_owned());
-        accounts.push(DecodedField { path, value });
-    }
-    for (index, account_id) in account_ids.iter().enumerate().skip(accounts.len()) {
-        accounts.push(DecodedField {
-            path: format!("extra_{index}"),
-            value: account_id.clone(),
-        });
-    }
+    // Actor calls expose a set of affected public accounts. Its order cannot
+    // establish IDL roles, and the receiver need not be the first IDL account.
+    let accounts = match payload {
+        InstructionPayload::Borsh(_) => account_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| DecodedField {
+                path: format!("account_{index}"),
+                value: id.clone(),
+            })
+            .collect(),
+        InstructionPayload::Words(_) => {
+            let mut accounts = Vec::new();
+            for (index, account) in instruction
+                .get("accounts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                let path = account
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("account_{index}"));
+                let value = account_ids
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| "-".to_owned());
+                accounts.push(DecodedField { path, value });
+            }
+            for (index, account_id) in account_ids.iter().enumerate().skip(accounts.len()) {
+                accounts.push(DecodedField {
+                    path: format!("extra_{index}"),
+                    value: account_id.clone(),
+                });
+            }
+
+            accounts
+        }
+    };
 
     let mut offset = 1;
     let mut args = Vec::new();
@@ -230,6 +282,10 @@ pub fn decode_instruction_words_with_idl(
     {
         let name = arg.get("name").and_then(Value::as_str).unwrap_or("arg");
         let Some(ty) = arg.get("type") else {
+            if matches!(payload, InstructionPayload::Borsh(_)) {
+                decode_error = Some(format!("missing type for argument {name}"));
+                break;
+            }
             args.push(DecodedField {
                 path: name.to_owned(),
                 value: "missing type".to_owned(),
@@ -237,7 +293,17 @@ pub fn decode_instruction_words_with_idl(
             continue;
         };
 
-        match decode_instruction_type(ty, instruction_words, offset, 0) {
+        let field = match payload {
+            InstructionPayload::Words(words) => decode_instruction_type(ty, words, offset, 0),
+            InstructionPayload::Borsh(bytes) => {
+                decode_borsh_type(ty, bytes, offset, &idl, 0).map(|decoded| InstructionDecoded {
+                    value: value_to_string(&decoded.value),
+                    type_label: idl_type_label(ty),
+                    consumed: decoded.consumed,
+                })
+            }
+        };
+        match field {
             Ok(decoded) => {
                 args.push(DecodedField {
                     path: format!("{name}: {}", decoded.type_label),
@@ -249,17 +315,35 @@ pub fn decode_instruction_words_with_idl(
                 let error = format!("{err:#}");
                 args.push(DecodedField {
                     path: format!("{name}: {}", idl_type_label(ty)),
-                    value: format!(
-                        "unsupported ({error}); raw words {}..{}",
-                        offset,
-                        instruction_words.len().saturating_sub(1)
-                    ),
+                    value: match payload {
+                        InstructionPayload::Words(words) => format!(
+                            "unsupported ({error}); raw words {}..{}",
+                            offset,
+                            words.len().saturating_sub(1)
+                        ),
+                        InstructionPayload::Borsh(_) => {
+                            format!("unsupported ({error}) at byte {offset}")
+                        }
+                    },
                 });
                 decode_error = Some(error);
                 break;
             }
         }
     }
+
+    let remaining_words = match payload {
+        InstructionPayload::Words(words) => words.get(offset..).unwrap_or_default().to_vec(),
+        InstructionPayload::Borsh(bytes) => {
+            if decode_error.is_none() && offset != bytes.len() {
+                decode_error = Some(format!(
+                    "{} trailing message byte(s)",
+                    bytes.len().saturating_sub(offset)
+                ));
+            }
+            Vec::new()
+        }
+    };
 
     Ok(InstructionDecodeReport {
         program_id: program_id.to_owned(),
@@ -272,7 +356,7 @@ pub fn decode_instruction_words_with_idl(
         accounts,
         args,
         decode_error,
-        remaining_words: instruction_words.get(offset..).unwrap_or_default().to_vec(),
+        remaining_words,
     })
 }
 

@@ -30,7 +30,7 @@ resolver = "3"
 [workspace.package]
 version = "0.2.0-rc15"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
@@ -42,7 +42,8 @@ cxx-qt-build = "0.9"
 cxx-qt-lib = "0.9"
 logos-inspector = { path = ".", default-features = false }
 serde = "1"
-serde_json = "1"
+# LEZ JSON-RPC carries native u128 balances, nonces and fee limits.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 tokio = "1"
 
 [features]
@@ -71,7 +72,7 @@ path = "tests/cli_backup.rs"
 [dependencies]
 anyhow = { workspace = true }
 base64 = "0.22"
-borsh = "1.6"
+borsh = { version = "1.6", features = ["derive"] }
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"], optional = true }
 futures-util = "0.3"
@@ -83,7 +84,7 @@ humantime = "2"
 k256 = { version = "0.13.3", features = ["ecdsa-core"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 redb = "4.1"
-risc0-zkvm = "3.0.5"
+risc0-zkvm = "3.1.0"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10.8"
@@ -94,20 +95,15 @@ tokio-util = { version = "0.7", features = ["io"] }
 url = "2.5"
 logos-inspector-testnet-v02-helper-protocol = { path = "crates/testnet-v02-helper-protocol" }
 
-common = { git = "https://github.com/3esmit/logos-execution-zone.git", rev = "e37876a64028a335eb693198a1ed6a0e875ec5b4" }
-indexer_service_protocol = { git = "https://github.com/3esmit/logos-execution-zone.git", rev = "e37876a64028a335eb693198a1ed6a0e875ec5b4", features = ["convert"] }
-lb-core = { package = "logos-blockchain-core", git = "https://github.com/3esmit/logos-blockchain.git", rev = "d8711bbc3d43d3ef9755ef9b73af32fd0f703160" }
-lee = { git = "https://github.com/3esmit/logos-execution-zone.git", rev = "e37876a64028a335eb693198a1ed6a0e875ec5b4" }
-lee_core = { git = "https://github.com/3esmit/logos-execution-zone.git", rev = "e37876a64028a335eb693198a1ed6a0e875ec5b4" }
-sequencer_service_rpc = { git = "https://github.com/3esmit/logos-execution-zone.git", rev = "e37876a64028a335eb693198a1ed6a0e875ec5b4", features = ["client"] }
-wallet = { git = "https://github.com/3esmit/logos-execution-zone.git", rev = "e37876a64028a335eb693198a1ed6a0e875ec5b4", optional = true }
-
-[patch."https://github.com/logos-blockchain/logos-blockchain.git"]
-logos-blockchain-common-http-client = { git = "https://github.com/3esmit/logos-blockchain.git", rev = "d8711bbc3d43d3ef9755ef9b73af32fd0f703160" }
-logos-blockchain-core = { git = "https://github.com/3esmit/logos-blockchain.git", rev = "d8711bbc3d43d3ef9755ef9b73af32fd0f703160" }
-logos-blockchain-chain-broadcast-service = { git = "https://github.com/3esmit/logos-blockchain.git", rev = "d8711bbc3d43d3ef9755ef9b73af32fd0f703160" }
-logos-blockchain-chain-service = { git = "https://github.com/3esmit/logos-blockchain.git", rev = "d8711bbc3d43d3ef9755ef9b73af32fd0f703160" }
-logos-blockchain-http-api-common = { git = "https://github.com/3esmit/logos-blockchain.git", rev = "d8711bbc3d43d3ef9755ef9b73af32fd0f703160" }
+# LEZ v0.4.1 and Logos Blockchain 0.5.0-rc.1.
+common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2" }
+indexer_service_protocol = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2", features = ["convert"] }
+lb-core = { package = "logos-blockchain-core", git = "https://github.com/logos-blockchain/logos-blockchain.git", rev = "91ba15d6f5c06131d88fe99d897c26ce4b360f0d" }
+lee = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2" }
+sequencer_service_rpc = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2", features = ["client"] }
+wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2", optional = true }
+program_loader_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", rev = "347821138182b9daf09b5a8472ef003d959f51b2" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30.1", features = ["fs", "process", "signal"] }

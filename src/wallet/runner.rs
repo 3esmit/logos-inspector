@@ -22,13 +22,26 @@ use crate::support::command_runner::{
 
 pub(super) enum LocalWalletInvocation<'a> {
     Version,
-    SubmitOnlySupport,
+    Help,
+    SendHelp,
+    SyncPrivateHelp,
     ProfileHomeProbe,
-    DeployProgram { program_path: &'a Path },
-    SyncPrivate,
+    DeployProgram {
+        program_path: &'a Path,
+        loader_args: Option<&'a [String]>,
+        segment_count: usize,
+    },
+    SyncPrivate {
+        confirmed: bool,
+    },
     Accounts,
-    SubmitPublicTransfer { args: &'a [String] },
-    Args { args: &'a [String], label: &'a str },
+    SubmitPublicTransfer {
+        args: &'a [String],
+    },
+    Args {
+        args: &'a [String],
+        label: &'a str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +49,16 @@ pub(super) struct LocalWalletOutput {
     pub(super) exit_status: String,
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
+}
+
+impl LocalWalletOutput {
+    pub(super) fn advertises(&self, token: &str) -> bool {
+        [&self.stdout, &self.stderr].into_iter().any(|output| {
+            String::from_utf8_lossy(output)
+                .split_whitespace()
+                .any(|word| word == token)
+        })
+    }
 }
 
 pub(super) trait LocalWalletRunner {
@@ -144,7 +167,18 @@ fn configure_invocation<'a>(
             command.arg("--version");
             ("wallet --version", LOCAL_WALLET_VERSION_TIMEOUT)
         }
-        LocalWalletInvocation::SubmitOnlySupport => {
+        LocalWalletInvocation::Help => {
+            command.arg("--help");
+            ("wallet --help", LOCAL_WALLET_VERSION_TIMEOUT)
+        }
+        LocalWalletInvocation::SyncPrivateHelp => {
+            command.args(["account", "sync-private", "--help"]);
+            (
+                "wallet account sync-private --help",
+                LOCAL_WALLET_VERSION_TIMEOUT,
+            )
+        }
+        LocalWalletInvocation::SendHelp => {
             command.args(["auth-transfer", "send", "--help"]);
             (
                 "wallet auth-transfer send --help",
@@ -155,12 +189,36 @@ fn configure_invocation<'a>(
             command.arg("account").arg("list");
             ("wallet account list", LOCAL_WALLET_PROFILE_TIMEOUT)
         }
-        LocalWalletInvocation::DeployProgram { program_path } => {
+        LocalWalletInvocation::DeployProgram {
+            program_path,
+            loader_args: Some(args),
+            segment_count,
+        } => {
+            command
+                .args(["program-loader", "deploy", "--elf"])
+                .arg(program_path)
+                .args(args);
+            // Each segment and the final header wait for inclusion separately.
+            // Allow four 12 s polls and 12 s of additional work per transaction.
+            let transactions = segment_count.min(program_loader_core::MAX_PROGRAM_SEGMENTS) + 1;
+            (
+                "wallet program-loader deploy",
+                Duration::from_secs(60 * transactions as u64),
+            )
+        }
+        LocalWalletInvocation::DeployProgram {
+            program_path,
+            loader_args: None,
+            ..
+        } => {
             command.arg("deploy-program").arg(program_path);
             ("wallet deploy-program", LOCAL_WALLET_DEPLOY_TIMEOUT)
         }
-        LocalWalletInvocation::SyncPrivate => {
+        LocalWalletInvocation::SyncPrivate { confirmed } => {
             command.arg("account").arg("sync-private");
+            if confirmed {
+                command.arg("--yes");
+            }
             ("wallet account sync-private", LOCAL_WALLET_SYNC_TIMEOUT)
         }
         LocalWalletInvocation::Accounts => {
@@ -169,7 +227,13 @@ fn configure_invocation<'a>(
         }
         LocalWalletInvocation::SubmitPublicTransfer { args } => {
             command.args(args);
-            ("wallet auth-transfer send", LOCAL_WALLET_SUBMIT_TIMEOUT)
+            let timeout = if args.iter().any(|arg| arg == "--submit-only") {
+                LOCAL_WALLET_SUBMIT_TIMEOUT
+            } else {
+                // LEZ 0.4 waits for inclusion before the CLI exits.
+                LOCAL_WALLET_MUTATION_TIMEOUT
+            };
+            ("wallet auth-transfer send", timeout)
         }
         LocalWalletInvocation::Args { args, label } => {
             command.args(args);
@@ -179,7 +243,7 @@ fn configure_invocation<'a>(
 }
 
 fn configure_local_wallet_command(command: &mut Command, wallet_home: &str) {
-    command.env_clear();
+    command.env_clear().env("SUPPRESS_VERBOSE_PRINTS", "1");
     for name in LOCAL_WALLET_ENV_ALLOWLIST {
         if let Some(value) = env::var_os(name) {
             command.env(name, value);
@@ -246,8 +310,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn program_loader_budget_includes_each_segment_and_header() {
+        for (count, seconds) in [(1, 120), (4, 300), (20, 1260)] {
+            let mut command = Command::new("wallet");
+            let (_, timeout) = configure_invocation(
+                &mut command,
+                LocalWalletInvocation::DeployProgram {
+                    program_path: Path::new("program.elf"),
+                    loader_args: Some(&[]),
+                    segment_count: count,
+                },
+            );
+            assert_eq!(timeout, Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
     fn submit_public_transfer_uses_a_bounded_deadline() {
-        let args = vec!["auth-transfer".to_owned(), "send".to_owned()];
+        let args = vec![
+            "auth-transfer".to_owned(),
+            "send".to_owned(),
+            "--submit-only".to_owned(),
+        ];
         let mut command = Command::new("wallet");
         let (label, timeout) = configure_invocation(
             &mut command,

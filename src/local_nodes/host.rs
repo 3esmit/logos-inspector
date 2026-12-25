@@ -15,7 +15,7 @@ use crate::{
     modules::logos_core::{
         BoxedModuleEventSubscription, ModuleCall, ModuleCallReply, ModuleCallTerminated,
         ModuleTransportClosed, ModuleTransportEvent, ModuleTransportKind, SharedModuleTransport,
-        dispatch_module_call, normalize_module_call_value,
+        dispatch_module_call, module_signature_matches, normalize_module_call_value,
     },
     source_routing::{
         ManagedModuleCallSpec, ManagedNodeAction,
@@ -39,6 +39,7 @@ use super::{
     },
     presentation,
     runtime::LogoscoreRuntimeStatus,
+    storage_liveness,
     workflow::normalized_profile,
 };
 
@@ -483,12 +484,19 @@ async fn observe_node(
         .err()
         .map(|error| error.to_string());
     if contract_error.is_some() {
+        // Preserve the contract error so this observation cannot reconcile
+        // an owned context or authorize dispatch of a lifecycle command.
+        let liveness = if kind == NodeKind::Storage && storage_liveness::supported(&metadata) {
+            observe_storage_running(module_transport, module).await
+        } else {
+            None
+        };
         return HostNodeObservation {
             kind,
             module_available: true,
             contract_error,
             context_initialized: None,
-            liveness: None,
+            liveness,
             liveness_error: None,
             managed_actions: None,
             managed_snapshot: None,
@@ -645,6 +653,18 @@ async fn observe_managed_node_lifecycle_v1(
             managed_snapshot: None,
         },
     }
+}
+
+async fn observe_storage_running(transport: &SharedModuleTransport, module: &str) -> Option<bool> {
+    let call = ModuleCall::new(
+        ModuleTransportKind::Module,
+        module,
+        storage_liveness::METHOD,
+        Vec::new(),
+    )
+    .ok()?;
+    let reply = dispatch_module_call(transport.as_ref(), call).await.ok()?;
+    storage_liveness::running(reply.into_value())
 }
 
 async fn observe_storage_lifecycle(
@@ -966,7 +986,10 @@ fn metadata_has_method(metadata: &Value, method: &str, signature: &str) -> bool 
     methods.is_some_and(|methods| {
         methods.iter().any(|candidate| {
             candidate.get("name").and_then(Value::as_str) == Some(method)
-                && candidate.get("signature").and_then(Value::as_str) == Some(signature)
+                && candidate
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|published| module_signature_matches(published, signature))
                 && candidate.get("isInvokable").and_then(Value::as_bool) != Some(false)
         })
     })
@@ -984,7 +1007,10 @@ fn metadata_has_event(metadata: &Value, event: &str, signature: &str) -> bool {
     events.is_some_and(|events| {
         events.iter().any(|candidate| {
             candidate.get("name").and_then(Value::as_str) == Some(event)
-                && candidate.get("signature").and_then(Value::as_str) == Some(signature)
+                && candidate
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|published| module_signature_matches(published, signature))
         })
     })
 }
@@ -2738,7 +2764,7 @@ fn project_node(
     } else {
         NodeLifecycleState::Unknown.as_str()
     };
-    LocalNodeStatus {
+    let mut node = LocalNodeStatus {
         kind: config.kind,
         key: config.kind.as_str().to_owned(),
         label: adapter_for(config.kind).label().to_owned(),
@@ -2769,7 +2795,18 @@ fn project_node(
             .cloned(),
         available_actions: host_available_actions(config, observation),
         detail: host_node_detail(config, observation),
+    };
+    if config.kind == NodeKind::Storage
+        && !compatible
+        && let Some(running) = observation.liveness
+    {
+        storage_liveness::project(&mut node, running);
+        node.ownership = "external".to_owned();
+        node.endpoint = None;
+        node.config_path = None;
+        node.data_dir = None;
     }
+    node
 }
 
 fn host_available_actions(
@@ -2925,6 +2962,7 @@ mod tests {
         bedrock_node_stopped: bool,
         reject_storage_initialize: bool,
         storage_lifecycle_status_available: bool,
+        storage_running_reply: Option<Value>,
         storage_node_lifecycle_v1_available: bool,
         emits_lifecycle_events: bool,
         lifecycle_event_success: bool,
@@ -2980,6 +3018,7 @@ mod tests {
                 bedrock_node_stopped: false,
                 reject_storage_initialize: false,
                 storage_lifecycle_status_available: true,
+                storage_running_reply: None,
                 storage_node_lifecycle_v1_available: false,
                 emits_lifecycle_events: true,
                 lifecycle_event_success: true,
@@ -3200,6 +3239,10 @@ mod tests {
                                 json!(true),
                             ))
                         }
+                        ("storage_module", "isRunning") => Ok(ModuleCallReply::new(
+                            ModuleTransportKind::Module,
+                            self.storage_running_reply.clone().context("unexpected Storage liveness call")?,
+                        )),
                         ("storage_module", "lifecycleStatus") => self.storage_lifecycle_status(),
                         ("storage_module", "nodeStatus") if storage_node_lifecycle_v1_available => {
                             self.storage_node_lifecycle_snapshot()
@@ -3340,6 +3383,11 @@ mod tests {
                 methods.retain(|method| {
                     method.get("name").and_then(Value::as_str) != Some("lifecycleStatus")
                 });
+                if self.storage_running_reply.is_some() {
+                    methods.push(
+                        json!({"name":"isRunning","signature":"isRunning()","isInvokable":true}),
+                    );
+                }
             }
             Box::pin(async move { Ok(metadata) })
         }
@@ -3877,6 +3925,28 @@ mod tests {
     }
 
     #[test]
+    fn basecamp_delivery_matches_published_lidl_lifecycle_signatures() -> Result<()> {
+        let mut metadata =
+            module_metadata("delivery_module", Some("nodeStopped(bool,tstr,int)"), false);
+        *metadata
+            .pointer_mut("/methods/0/signature")
+            .context("missing createNode signature")? = json!("createNode(tstr)");
+        *metadata
+            .pointer_mut("/events/0/signature")
+            .context("missing nodeStarted signature")? = json!("nodeStarted(bool,tstr,int)");
+        validate_lifecycle_contract(NodeKind::Messaging, &metadata)?;
+
+        *metadata
+            .pointer_mut("/events/1/signature")
+            .context("missing nodeStopped signature")? = json!("nodeStopped(bool,tstr,uint)");
+        anyhow::ensure!(
+            validate_lifecycle_contract(NodeKind::Messaging, &metadata).is_err(),
+            "Delivery accepted nodeStopped with an unsigned status code"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn basecamp_storage_requires_authoritative_lifecycle_status() -> Result<()> {
         let mut metadata = module_metadata(
             "storage_module",
@@ -3893,6 +3963,81 @@ mod tests {
             .err()
             .context("Storage contract accepted a module without lifecycleStatus()")?;
         anyhow::ensure!(error.to_string().contains("lifecycleStatus()"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_running_probe_only_projects_liveness() -> Result<()> {
+        for (reply, expected) in [
+            (json!({"result":true}), "running"),
+            (json!(false), "stopped"),
+            (json!({"running":true}), "unknown"),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let store = LocalNodeStore::for_config_dir(directory.path().to_path_buf());
+            let recording = RecordingHostTransport {
+                storage_running_reply: Some(reply),
+                ..RecordingHostTransport::without_storage_lifecycle_status()
+            };
+            let transport: SharedModuleTransport = Arc::new(recording.clone());
+            let report = status_with_store("default", &transport, &store).await?;
+            let storage = report
+                .nodes
+                .iter()
+                .find(|node| node.kind == NodeKind::Storage)
+                .context("missing Storage status")?;
+            anyhow::ensure!(
+                storage.run_state == expected,
+                "expected Storage state {expected}, got {}",
+                storage.run_state
+            );
+            anyhow::ensure!(storage.available_actions.is_empty());
+            if expected != "unknown" {
+                anyhow::ensure!(storage.ownership == "external");
+                anyhow::ensure!(storage.detail.contains("read-only"));
+            }
+            let state = store.load()?;
+            let config = state
+                .active_topology("default")
+                .and_then(|record| {
+                    record
+                        .nodes
+                        .iter()
+                        .find(|node| node.kind == NodeKind::Storage)
+                })
+                .context("missing Storage configuration")?;
+            anyhow::ensure!(!config.installed);
+            anyhow::ensure!(
+                state
+                    .module_context_topology_id(NodeKind::Storage)
+                    .is_none()
+            );
+            let attempted = action_with_store(
+                "default",
+                initialize_request(NodeKind::Storage),
+                &transport,
+                &store,
+            )
+            .await?;
+            anyhow::ensure!(
+                attempted
+                    .operations
+                    .last()
+                    .map(|operation| operation.status.as_str())
+                    == Some("failed"),
+                "initializing read-only Storage did not fail"
+            );
+            let calls = recording.calls()?;
+            let storage_calls: Vec<_> = calls
+                .iter()
+                .filter(|call| call.module() == "storage_module")
+                .map(ModuleCall::method)
+                .collect();
+            anyhow::ensure!(
+                storage_calls == ["isRunning", "isRunning"],
+                "unexpected Storage calls: {storage_calls:?}"
+            );
+        }
         Ok(())
     }
 

@@ -34,6 +34,9 @@ use super::{BACKUP_CID_MAX_BYTES, STORAGE_CID_MAX_BYTES};
 use super::{layer::STORAGE_SOURCE_MODES, parse_backup_cid, parse_storage_cid, transport};
 
 const DEFAULT_BLOCK_SIZE: u64 = 65_536;
+const UPLOAD_ADVERTISE: bool = true;
+const DOWNLOAD_IS_PRIVATE: bool = false;
+const DOWNLOAD_ADVERTISE: bool = false;
 const SHARED_IDL_DOWNLOAD_FILENAME: &str = "shared-idl.json";
 const MANIFEST_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STORAGE_DOWNLOAD_CANCEL_RETRY_INTERVAL: Duration = Duration::from_millis(25);
@@ -496,6 +499,7 @@ impl StorageClient {
         match &self.adapter {
             StorageOperationAdapter::Module(ModuleTransportKind::Module) => bail!("{module_error}"),
             StorageOperationAdapter::Module(ModuleTransportKind::LogoscoreCli) => {
+                ensure_module_download_scope(local_only)?;
                 anyhow::ensure!(
                     module_transport.kind() == ModuleTransportKind::LogoscoreCli,
                     "resolved module transport `logoscore_cli` is unavailable; active transport is `{}`",
@@ -509,6 +513,8 @@ impl StorageClient {
                         json!(path),
                         json!(local_only),
                         json!(DEFAULT_BLOCK_SIZE),
+                        json!(DOWNLOAD_IS_PRIVATE),
+                        json!(DOWNLOAD_ADVERTISE),
                     ],
                     &[
                         ("cid", cid),
@@ -704,7 +710,11 @@ fn operation_plan(
             plan_for_client(
                 client,
                 "downloadManifest",
-                vec![json!(cid)],
+                vec![
+                    json!(cid),
+                    json!(DOWNLOAD_IS_PRIVATE),
+                    json!(DOWNLOAD_ADVERTISE),
+                ],
                 vec![("cid", cid)],
                 true,
             )
@@ -712,7 +722,17 @@ fn operation_plan(
         StorageOperation::Fetch => {
             let payload: CidPayload = request.payload("storage fetch")?;
             let cid = parse_storage_cid(payload.cid)?;
-            plan_for_client(client, "fetch", vec![json!(cid)], vec![("cid", cid)], true)
+            plan_for_client(
+                client,
+                "fetch",
+                vec![
+                    json!(cid),
+                    json!(DOWNLOAD_IS_PRIVATE),
+                    json!(DOWNLOAD_ADVERTISE),
+                ],
+                vec![("cid", cid)],
+                true,
+            )
         }
         StorageOperation::Upload => {
             let payload: UploadPayload = request.payload("storage upload")?;
@@ -724,7 +744,7 @@ fn operation_plan(
             plan_for_client(
                 client,
                 "uploadUrl",
-                vec![json!(path), json!(block_size)],
+                vec![json!(path), json!(block_size), json!(UPLOAD_ADVERTISE)],
                 vec![("path", path)],
                 true,
             )
@@ -743,21 +763,26 @@ fn operation_plan(
                 }),
             );
             match client.adapter {
-                StorageOperationAdapter::Module(transport) => Ok((
-                    StorageOperationPlan::Module {
-                        transport,
-                        method: "downloadToUrl",
-                        args: vec![
-                            json!(cid),
-                            json!(path),
-                            json!(payload.local_only),
-                            json!(payload.block_size.max(1)),
-                        ],
-                        context: vec![("cid", cid), ("path", path)],
-                        dispatch: true,
-                    },
-                    context,
-                )),
+                StorageOperationAdapter::Module(transport) => {
+                    ensure_module_download_scope(payload.local_only)?;
+                    Ok((
+                        StorageOperationPlan::Module {
+                            transport,
+                            method: "downloadToUrl",
+                            args: vec![
+                                json!(cid),
+                                json!(path),
+                                json!(payload.local_only),
+                                json!(payload.block_size.max(1)),
+                                json!(DOWNLOAD_IS_PRIVATE),
+                                json!(DOWNLOAD_ADVERTISE),
+                            ],
+                            context: vec![("cid", cid), ("path", path)],
+                            dispatch: true,
+                        },
+                        context,
+                    ))
+                }
                 StorageOperationAdapter::Rest { endpoint } => Ok((
                     StorageOperationPlan::Rest(StorageRestOperation::Download(
                         StorageDownloadRequest {
@@ -777,6 +802,15 @@ fn operation_plan(
             plan_for_client(client, "remove", vec![json!(cid)], vec![("cid", cid)], true)
         }
     }
+}
+
+fn ensure_module_download_scope(local_only: bool) -> Result<()> {
+    // downloadToUrl may fetch the manifest before checking the local flag.
+    anyhow::ensure!(
+        !local_only,
+        "local-only Storage file downloads require Direct REST"
+    );
+    Ok(())
 }
 
 fn plan_for_client(
@@ -986,11 +1020,20 @@ async fn logoscore_cli_download_by_terminal_event(
         .get(2)
         .and_then(Value::as_bool)
         .context("storage download has no local-only argument")?;
+    ensure_module_download_scope(local_only)?;
     let block_size = dispatch_args
         .get(3)
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
         .context("storage download has no valid block size")?;
+    let is_private = dispatch_args
+        .get(4)
+        .and_then(Value::as_bool)
+        .context("storage download has no privacy argument")?;
+    let advertise = dispatch_args
+        .get(5)
+        .and_then(Value::as_bool)
+        .context("storage download has no advertise argument")?;
     let filename = Path::new(path)
         .file_name()
         .and_then(|value| value.to_str())
@@ -1018,6 +1061,8 @@ async fn logoscore_cli_download_by_terminal_event(
                 cid: &worker_cid,
                 local_only,
                 block_size,
+                is_private,
+                advertise,
                 staged: &staged,
                 max_bytes,
             },
@@ -1082,6 +1127,8 @@ struct LogoscoreCliDownloadRequest<'a> {
     cid: &'a str,
     local_only: bool,
     block_size: u64,
+    is_private: bool,
+    advertise: bool,
     staged: &'a crate::modules::logos_core::LogoscoreSharedDownload,
     max_bytes: Option<usize>,
 }
@@ -1096,6 +1143,8 @@ fn logoscore_cli_download_by_terminal_event_blocking(
         cid,
         local_only,
         block_size,
+        is_private,
+        advertise,
         staged,
         max_bytes,
     } = request;
@@ -1137,15 +1186,17 @@ fn logoscore_cli_download_by_terminal_event_blocking(
                 );
             }
         },
-        Ok(None) => match fetch_download_manifest_size(runtime, cid, &control) {
-            Ok(expected_bytes) => expected_bytes,
-            Err(error) => {
-                return cleanup_download_watch_before_dispatch(
-                    error.context("failed to resolve Storage download size before dispatch"),
-                    &mut watch,
-                );
+        Ok(None) => {
+            match fetch_download_manifest_size(runtime, cid, is_private, advertise, &control) {
+                Ok(expected_bytes) => expected_bytes,
+                Err(error) => {
+                    return cleanup_download_watch_before_dispatch(
+                        error.context("failed to resolve Storage download size before dispatch"),
+                        &mut watch,
+                    );
+                }
             }
-        },
+        }
         Err(error) => {
             return cleanup_download_watch_before_dispatch(error, &mut watch);
         }
@@ -1178,6 +1229,8 @@ fn logoscore_cli_download_by_terminal_event_blocking(
             staged_path,
             local_only.to_string(),
             block_size.to_string(),
+            is_private.to_string(),
+            advertise.to_string(),
         ],
         control.clone(),
     );
@@ -1286,13 +1339,19 @@ fn logoscore_cli_download_by_terminal_event_blocking(
 fn fetch_download_manifest_size(
     runtime: &crate::modules::logos_core::LogoscoreCliRuntime,
     cid: &str,
+    is_private: bool,
+    advertise: bool,
     control: &CommandControl,
 ) -> Result<u64> {
     transport::logoscore_cli_call_value_controlled_with_runtime(
         runtime,
         super::layer::module_id(),
         "downloadManifest",
-        &[cid.to_owned()],
+        &[
+            cid.to_owned(),
+            is_private.to_string(),
+            advertise.to_string(),
+        ],
         control.clone(),
     )?;
     loop {
@@ -1860,6 +1919,10 @@ async fn logoscore_cli_upload_by_terminal_event(
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
         .context("storage upload has no valid block size")?;
+    let advertise = dispatch_args
+        .get(2)
+        .and_then(Value::as_bool)
+        .context("storage upload has no advertise argument")?;
     let runtime = module_transport
         .logoscore_cli_transport()
         .context("active LogosCore CLI transport does not expose its runtime")?
@@ -1879,6 +1942,7 @@ async fn logoscore_cli_upload_by_terminal_event(
             &runtime,
             &path,
             block_size,
+            advertise,
             &context,
             command_control,
             &worker_effect_may_have_started,
@@ -1913,6 +1977,7 @@ fn logoscore_cli_upload_by_terminal_event_blocking(
     runtime: &crate::modules::logos_core::LogoscoreCliRuntime,
     path: &str,
     block_size: u64,
+    advertise: bool,
     context: &[(&'static str, String)],
     control: CommandControl,
     effect_may_have_started: &AtomicBool,
@@ -1947,7 +2012,7 @@ fn logoscore_cli_upload_by_terminal_event_blocking(
         runtime,
         super::layer::module_id(),
         "uploadUrl",
-        &[path.to_owned(), block_size],
+        &[path.to_owned(), block_size, advertise.to_string()],
         control.clone(),
     );
     let raw_session = match dispatch {
@@ -2614,7 +2679,17 @@ mod tests {
                     .map_err(|_| anyhow::anyhow!("manifest poll calls lock failed"))?
                     .push(call.method().to_owned());
                 let value = match call.method() {
-                    "downloadManifest" => Value::Null,
+                    "downloadManifest" => {
+                        anyhow::ensure!(
+                            matches!(
+                                call.args(),
+                                [Value::String(_), Value::Bool(false), Value::Bool(false)]
+                            ),
+                            "unexpected Storage manifest download flags: {:?}",
+                            call.args()
+                        );
+                        Value::Null
+                    }
                     "manifests" => self
                         .manifest_replies
                         .lock()
@@ -2794,10 +2869,12 @@ case "$1" in
         esac
         ;;
       downloadManifest)
+        [ "$#" -eq 7 ] && [ "$5" = false ] && [ "$6" = false ] || exit 93
         touch "$state/manifest-fetched"
         printf '%s\n' '{"status":"ok","result":{"success":true,"value":null,"error":null}}'
         ;;
       uploadUrl)
+        [ "$#" -eq 7 ] && [ "$6" = true ] || exit 93
         printf x >> "$state/upload-count"
         touch "$state/dispatched"
         if [ "$mode" = "dispatch_failure" ]; then exit 8; fi
@@ -2810,6 +2887,7 @@ case "$1" in
         printf '%s\n' '{"status":"ok","result":{"success":true,"value":null,"error":null}}'
         ;;
       downloadToUrl)
+        [ "$#" -eq 10 ] && [ "$6" = false ] && [ "$8" = false ] && [ "$9" = false ] || exit 93
         printf x >> "$state/download-count"
         printf '%s' "$5" > "$state/download-staged-path"
         if [ "$mode" != "download_dispatch_failure" ]; then
@@ -3142,6 +3220,58 @@ esac
     }
 
     #[test]
+    fn module_download_uses_direct_network_without_advertising() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("download.bin");
+        let path = target
+            .to_str()
+            .context("module download path is not UTF-8")?;
+        let request = request(json!({
+            "adapter": { "source_mode": "module", "inputs": {} },
+            "payload": { "cid": "cid-a", "path": path, "block_size": 32_768 }
+        }))?;
+
+        let parsed = StorageOperationRequest::parse(&request, StorageOperation::Download)?;
+
+        let expected = StorageOperationPlan::Module {
+            transport: ModuleTransportKind::Module,
+            method: "downloadToUrl",
+            args: vec![
+                json!("cid-a"),
+                json!(path),
+                json!(false),
+                json!(32_768),
+                json!(false),
+                json!(false),
+            ],
+            context: vec![("cid", "cid-a".to_owned()), ("path", path.to_owned())],
+            dispatch: true,
+        };
+        anyhow::ensure!(parsed.plan == expected, "unexpected module download plan");
+        Ok(())
+    }
+
+    #[test]
+    fn module_local_only_download_is_rejected_before_dispatch() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let target = directory.path().join("download.bin");
+        for source_mode in ["module", "logoscore_cli"] {
+            let request = request(json!({
+                "adapter": { "source_mode": source_mode, "inputs": {} },
+                "payload": { "cid": "cid-a", "path": target, "local_only": true }
+            }))?;
+            let error = StorageOperationRequest::parse(&request, StorageOperation::Download)
+                .err()
+                .context("module local-only download was accepted")?;
+            anyhow::ensure!(
+                error.to_string().contains("require Direct REST"),
+                "{error:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exact_cid_actions_reject_route_breaking_and_oversized_values() -> Result<()> {
         for cid in [
             "cid/child".to_owned(),
@@ -3242,7 +3372,7 @@ esac
         let expected = StorageOperationPlan::Module {
             transport: ModuleTransportKind::Module,
             method: "uploadUrl",
-            args: vec![json!("/tmp/a"), json!(DEFAULT_BLOCK_SIZE)],
+            args: vec![json!("/tmp/a"), json!(DEFAULT_BLOCK_SIZE), json!(true)],
             context: vec![("path", "/tmp/a".to_owned())],
             dispatch: true,
         };
@@ -3594,7 +3724,7 @@ esac
         let expected = StorageOperationPlan::Module {
             transport: ModuleTransportKind::Module,
             method: "fetch",
-            args: vec![json!("cid-a")],
+            args: vec![json!("cid-a"), json!(false), json!(false)],
             context: vec![("cid", "cid-a".to_owned())],
             dispatch: true,
         };
@@ -3640,10 +3770,44 @@ esac
                 "Storage Cache did not return its exact dispatch acknowledgement"
             );
             anyhow::ensure!(
-                transport.calls()? == [("fetch".to_owned(), vec![json!("cid-cache")])],
+                transport.calls()?
+                    == [(
+                        "fetch".to_owned(),
+                        vec![json!("cid-cache"), json!(false), json!(false)]
+                    )],
                 "Storage Cache issued calls beyond one exact-CID fetch"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn logoscore_cli_local_only_shared_idl_download_is_rejected() -> Result<()> {
+        let recorder = Arc::new(CacheDispatchTransport::new(
+            ModuleTransportKind::LogoscoreCli,
+        ));
+        let transport: SharedModuleTransport = recorder.clone();
+        let client = StorageClient::from_initialization(&json!({
+            "source_mode": "logoscore_cli",
+            "inputs": {}
+        }))?;
+
+        let error = client
+            .download_bytes_bounded_controlled(
+                &transport,
+                "cid-idl",
+                true,
+                "shared IDL module download should be available",
+                22,
+                module_call_control(Duration::from_secs(5)),
+            )
+            .await
+            .err()
+            .context("local-only shared IDL download was accepted")?;
+        anyhow::ensure!(
+            error.to_string().contains("require Direct REST") && recorder.calls()?.is_empty(),
+            "local-only shared IDL download reached module transport: {error:#}"
+        );
         Ok(())
     }
 
@@ -4888,7 +5052,11 @@ esac
             transport.calls()?
                 == [(
                     "uploadUrl".to_owned(),
-                    vec![json!("/tmp/basecamp-upload.bin"), json!(DEFAULT_BLOCK_SIZE)]
+                    vec![
+                        json!("/tmp/basecamp-upload.bin"),
+                        json!(DEFAULT_BLOCK_SIZE),
+                        json!(true)
+                    ]
                 )],
             "Basecamp upload unexpectedly changed its native dispatch"
         );

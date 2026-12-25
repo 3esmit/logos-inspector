@@ -13,6 +13,7 @@ use crate::{
         storage_download_contract::{
             STORAGE_DOWNLOAD_V2_METHOD, is_storage_download_v2_method_signature,
         },
+        storage_upload_contract::{STORAGE_UPLOAD_DONE_EVENT, validate_storage_upload_interface},
     },
 };
 
@@ -23,7 +24,6 @@ use super::base::{
 
 const STORAGE_DOWNLOAD_PROTOCOL_METHOD: &str = "downloadProtocol";
 const STORAGE_DOWNLOAD_DONE_EVENT: &str = "storageDownloadDoneV2";
-const STORAGE_UPLOAD_DONE_EVENT: &str = "storageUploadDone";
 const BASECAMP_EVENT_TRANSPORT_PROTOCOL: &str = "basecamp.host-events";
 const BASECAMP_EVENT_TRANSPORT_VERSION: u64 = 1;
 
@@ -274,36 +274,7 @@ fn ensure_storage_backup_upload_metadata(module_info: &ProbeReport) -> Result<()
             .unwrap_or("Storage module metadata did not contain callable methods");
         anyhow::anyhow!("Storage module metadata is unavailable: {detail}")
     })?;
-    let methods = value
-        .get("methods")
-        .and_then(Value::as_array)
-        .context("Storage module metadata does not contain methods")?;
-    let events = value
-        .get("events")
-        .and_then(Value::as_array)
-        .context("Storage module metadata does not contain events")?;
-    for (name, signature) in [
-        ("uploadUrl", "uploadUrl(QString,int)"),
-        ("uploadCancel", "uploadCancel(QString)"),
-    ] {
-        anyhow::ensure!(
-            methods.iter().any(|method| {
-                method.get("name").and_then(Value::as_str) == Some(name)
-                    && method.get("signature").and_then(Value::as_str) == Some(signature)
-                    && method.get("isInvokable").and_then(Value::as_bool) == Some(true)
-            }),
-            "Storage module metadata does not expose invokable `{signature}`"
-        );
-    }
-    anyhow::ensure!(
-        events.iter().any(|event| {
-            event.get("name").and_then(Value::as_str) == Some(STORAGE_UPLOAD_DONE_EVENT)
-                && event.get("signature").and_then(Value::as_str)
-                    == Some("storageUploadDone(QString)")
-        }),
-        "Storage module metadata does not expose `storageUploadDone(QString)`"
-    );
-    Ok(())
+    validate_storage_upload_interface(&value["methods"], &value["events"])
 }
 
 fn storage_module_info_value(module_info: &ProbeReport) -> Option<&Value> {
@@ -464,12 +435,12 @@ mod tests {
                 {
                     "isInvokable": true,
                     "name": "uploadUrl",
-                    "signature": "uploadUrl(QString,int)"
+                    "signature": "uploadUrl(tstr,int,bool)"
                 },
                 {
                     "isInvokable": true,
                     "name": "uploadCancel",
-                    "signature": "uploadCancel(QString)"
+                    "signature": "uploadCancel(tstr)"
                 }
             ],
             "events": [
@@ -479,7 +450,7 @@ mod tests {
                 },
                 {
                     "name": STORAGE_UPLOAD_DONE_EVENT,
-                    "signature": "storageUploadDone(QString)"
+                    "signature": "storageUploadDone(tstr)"
                 }
             ]
         })

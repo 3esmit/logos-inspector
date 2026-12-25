@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use lee::{AccountId, PublicKey};
+use lee::{PublicKey, SignedTransaction as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -20,6 +20,10 @@ pub struct AccountTransactionSummary {
     pub direction: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_bytes: Option<Vec<u8>>,
     pub account_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signer_account_ids: Vec<String>,
@@ -45,6 +49,8 @@ impl From<&AccountTransactionSummary> for TransactionSummary {
             hash: summary.hash.clone(),
             kind: summary.kind.clone(),
             program_id_hex: summary.program_id_hex.clone(),
+            program_account_id: summary.program_account_id.clone(),
+            message_bytes: summary.message_bytes.clone(),
             account_ids: summary.account_ids.clone(),
             nonces: summary.nonces.clone(),
             instruction_data: summary.instruction_data.clone(),
@@ -61,6 +67,14 @@ pub(crate) fn summarize_indexer_transaction(
     index: usize,
 ) -> AccountTransactionSummary {
     if let Some(kind) = compact_transaction_kind(value) {
+        let program_account_id = value
+            .get("program_account_id")
+            .and_then(Value::as_str)
+            .and_then(normalize_account_id_text);
+        let message_bytes = program_account_id
+            .as_ref()
+            .and_then(|_| value.get("instruction_data")?.as_str())
+            .and_then(|encoded| hex::decode(encoded).ok());
         return AccountTransactionSummary {
             index,
             hash: value
@@ -76,11 +90,46 @@ pub(crate) fn summarize_indexer_transaction(
             account_ids: compact_transaction_account_field_strings(value, "account_id"),
             signer_account_ids: transaction_signer_account_ids(value),
             nonces: compact_transaction_account_field_strings(value, "nonce"),
-            instruction_data: value_list_u32(value.get("instruction_data")),
+            instruction_data: if program_account_id.is_some() {
+                Vec::new()
+            } else {
+                value_list_u32(value.get("instruction_data"))
+            },
+            program_account_id,
+            message_bytes,
             transfer_outputs: summarize_transfer_outputs(value),
             bytecode_len: value_usize(value.get("bytecode_size")),
             raw: value.clone(),
         };
+    }
+
+    if let Ok(indexed) =
+        serde_json::from_value::<indexer_service_protocol::Transaction>(value.clone())
+    {
+        let hash = indexed.hash().to_string();
+        if let Ok(transaction) = common::transaction::LeeTransaction::try_from(indexed) {
+            let summary = crate::lez::summarize_transaction(&transaction);
+            let nonces = match &transaction {
+                common::transaction::LeeTransaction::Public(tx) => tx.nonces(),
+                common::transaction::LeeTransaction::PrivacyPreserving(tx) => tx.nonces(),
+            };
+            return AccountTransactionSummary {
+                index,
+                hash,
+                kind: summary.kind,
+                direction: None,
+                program_id_hex: summary.program_id_hex,
+                program_account_id: summary.program_account_id,
+                message_bytes: summary.message_bytes,
+                account_ids: summary.account_ids,
+                signer_account_ids: nonces.keys().map(ToString::to_string).collect(),
+                nonces: summary.nonces,
+                instruction_data: summary.instruction_data,
+                transfer_outputs: summarize_transfer_outputs(value),
+                bytecode_len: summary.bytecode_len,
+                raw: value.clone(),
+            };
+        }
     }
 
     let (kind, payload) = enum_payload(value);
@@ -99,6 +148,8 @@ pub(crate) fn summarize_indexer_transaction(
             .unwrap_or_else(|| "-".to_owned()),
         kind: kind.to_owned(),
         direction: None,
+        program_account_id: None,
+        message_bytes: None,
         program_id_hex: message
             .get("program_id")
             .map(value_to_string)
@@ -113,19 +164,34 @@ pub(crate) fn summarize_indexer_transaction(
     }
 }
 
+pub(super) fn is_legacy_rpc_transaction(value: &Value) -> bool {
+    let (kind, payload) = enum_payload(value);
+    kind == "ProgramDeployment"
+        || payload
+            .pointer("/witness_set/signatures_and_public_keys")
+            .is_some()
+        || payload.pointer("/message/program_id").is_some()
+        || payload.pointer("/message/instruction_data").is_some()
+        || payload.pointer("/message/public_account_ids").is_some()
+}
+
 pub(crate) fn verified_indexer_transaction_summary(
     value: &Value,
     expected_hash: &str,
 ) -> anyhow::Result<TransactionSummary> {
-    let indexed = serde_json::from_value::<indexer_service_protocol::Transaction>(value.clone())
-        .map_err(|_| {
+    let (advertised_hash, summary) = if is_legacy_rpc_transaction(value) {
+        crate::lez::legacy::indexer::transaction(value)?
+    } else {
+        let indexed = indexer_service_protocol::Transaction::deserialize(value).map_err(|_| {
             crate::lez::evidence_protocol_error("Indexer transaction has invalid layout")
         })?;
-    let advertised_hash = indexed.hash().to_string();
-    let transaction: common::transaction::LeeTransaction = indexed.try_into().map_err(|_| {
-        crate::lez::evidence_protocol_error("Indexer transaction conversion failed")
-    })?;
-    let summary = super::super::transactions::summarize_transaction(&transaction);
+        let hash = indexed.hash().to_string();
+        let transaction: common::transaction::LeeTransaction =
+            indexed.try_into().map_err(|_| {
+                crate::lez::evidence_protocol_error("Indexer transaction conversion failed")
+            })?;
+        (hash, crate::lez::summarize_transaction(&transaction))
+    };
     let requested_hash = crate::parse_hash(expected_hash, "transaction hash")?.to_string();
     if advertised_hash != summary.hash || requested_hash != summary.hash {
         return Err(crate::lez::evidence_protocol_error(
@@ -172,6 +238,49 @@ pub(super) fn validated_compact_indexer_transaction(
 }
 
 fn validate_compact_public_transaction(value: &Value) -> anyhow::Result<()> {
+    if let Some(program) = value.get("program_account_id") {
+        validate_compact_accounts(value)?;
+        if program
+            .as_str()
+            .and_then(normalize_account_id_text)
+            .is_none()
+            || value.get("program_id").is_some()
+            || value
+                .get("accounts")
+                .and_then(Value::as_array)
+                .is_none_or(|accounts| {
+                    accounts.iter().any(|account| {
+                        account
+                            .get("program_account_id")
+                            .and_then(Value::as_str)
+                            .and_then(normalize_account_id_text)
+                            .is_none()
+                    })
+                })
+            || value
+                .get("instruction_data")
+                .and_then(Value::as_str)
+                .and_then(|encoded| hex::decode(encoded).ok())
+                .is_none()
+            || compact_u64(value.get("signature_count")).is_none()
+        {
+            return Err(compact_transaction_error());
+        }
+        let fee = value.get("fee").ok_or_else(compact_transaction_error)?;
+        if !fee.is_null()
+            && (fee
+                .get("payer")
+                .and_then(Value::as_str)
+                .and_then(normalize_account_id_text)
+                .is_none()
+                || compact_u64(fee.get("gas_limit")).is_none()
+                || compact_u64(fee.get("tip")).is_none()
+                || compact_u128(fee.get("max_fee")).is_none())
+        {
+            return Err(compact_transaction_error());
+        }
+        return Ok(());
+    }
     let program_id = value
         .get("program_id")
         .and_then(Value::as_str)
@@ -195,15 +304,20 @@ fn validate_compact_public_transaction(value: &Value) -> anyhow::Result<()> {
 
 fn validate_compact_private_transaction(value: &Value) -> anyhow::Result<()> {
     validate_compact_accounts(value)?;
-    let counts_are_valid = [
-        "new_commitments_count",
-        "nullifiers_count",
-        "encrypted_states_count",
-        "signature_count",
-        "proof_size",
-    ]
-    .into_iter()
-    .all(|field| compact_u64(value.get(field)).is_some());
+    let fields: &[&str] = if value.get("private_actions_count").is_some() {
+        &["private_actions_count", "signature_count", "proof_size"]
+    } else {
+        &[
+            "new_commitments_count",
+            "nullifiers_count",
+            "encrypted_states_count",
+            "signature_count",
+            "proof_size",
+        ]
+    };
+    let counts_are_valid = fields
+        .iter()
+        .all(|field| compact_u64(value.get(*field)).is_some());
     let validity_start = compact_u64(value.get("validity_window_start"));
     let validity_end = compact_u64(value.get("validity_window_end"));
     if !counts_are_valid
@@ -252,8 +366,8 @@ fn compact_u64(value: Option<&Value>) -> Option<u64> {
 fn compact_u128(value: Option<&Value>) -> Option<u128> {
     value.and_then(|value| {
         value
-            .as_u64()
-            .map(u128::from)
+            .as_number()
+            .and_then(serde_json::Number::as_u128)
             .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
     })
 }
@@ -273,9 +387,13 @@ pub(crate) fn with_account_direction(
         normalize_account_id_text(signer).as_deref() == Some(normalized_account_id.as_str())
     }) {
         summary.direction = Some("outgoing".to_owned());
-    } else if summary.account_ids.iter().any(|account| {
-        normalize_account_id_text(account).as_deref() == Some(normalized_account_id.as_str())
-    }) {
+    // The official compact module response gives a signature count and
+    // padded nonces. Neither identifies which accounts actually signed.
+    } else if summary.raw.get("signature_count").is_none()
+        && summary.account_ids.iter().any(|account| {
+            normalize_account_id_text(account).as_deref() == Some(normalized_account_id.as_str())
+        })
+    {
         summary.direction = Some("incoming".to_owned());
     }
     summary
@@ -356,8 +474,14 @@ fn transaction_signer_account_ids(payload: &Value) -> Vec<String> {
     signatures
         .iter()
         .filter_map(transaction_signature_public_key)
-        .filter_map(|public_key| public_key.parse::<PublicKey>().ok())
-        .map(|public_key| AccountId::from(&public_key).to_string())
+        .filter_map(|public_key| {
+            // Full v0.2 indexer JSON uses Base64 keys, some summaries use hex.
+            public_key.parse::<PublicKey>().ok().or_else(|| {
+                let bytes = BASE64_STANDARD.decode(public_key).ok()?.try_into().ok()?;
+                PublicKey::try_new(bytes).ok()
+            })
+        })
+        .map(|public_key| crate::lez::legacy::signer_account_id(&public_key).to_string())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -482,6 +606,141 @@ mod tests {
         if second.amount.as_deref() != Some("4") {
             bail!("unexpected second amount: {:?}", second.amount);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_sdk_transaction_uses_nonce_keys_as_signers_and_checks_root_bytes() -> Result<()> {
+        use lee::{
+            Actor, Authority, PublicTransaction, public_transaction,
+            signature::{INITIAL_KEY_TYPE, PublicAccountSecret, Signer},
+        };
+        use lee_core::account::Nonce;
+
+        let nonce = Nonce(u128::MAX - 1);
+        let signer = Signer::new(
+            &PublicAccountSecret::new([8; 32]),
+            nonce,
+            INITIAL_KEY_TYPE,
+            INITIAL_KEY_TYPE,
+        );
+        let signer_id = signer.account_id();
+        let actor = Actor::native_balance(signer_id);
+        let message = public_transaction::Message::try_new_with_fees(
+            actor,
+            [(actor, Authority::Signer)],
+            std::collections::BTreeMap::from([(signer_id, nonce)]),
+            lee::native_token::Message::ReadState,
+            lee::FeeDeclaration::new(signer_id, 50, 0, u128::MAX),
+        )?;
+        let witnesses = public_transaction::WitnessSet::sign(&message, &[3; 32], &[signer]);
+        let transaction =
+            common::transaction::LeeTransaction::Public(PublicTransaction::new(message, witnesses));
+        let hash = transaction.hash().to_string();
+        // Exercise JSON text parsing as well as the SDK conversion. Both
+        // native numbers exceed u64 and must survive to reproduce the hash.
+        let encoded =
+            serde_json::to_string(&indexer_service_protocol::Transaction::from(transaction))?;
+        let mut raw: Value = serde_json::from_str(&encoded)?;
+        anyhow::ensure!(
+            compact_u128(raw.pointer("/Public/message/fee/max_fee")) == Some(u128::MAX)
+        );
+        let verified = verified_indexer_transaction_summary(&raw, &hash)?;
+        anyhow::ensure!(verified.message_bytes == Some(vec![2]));
+        anyhow::ensure!(verified.nonces == vec![nonce.0.to_string()]);
+        anyhow::ensure!(verified.raw_signature_valid.is_none());
+        let indexed = with_account_direction(
+            summarize_indexer_transaction(&raw, 0),
+            &signer_id.to_string(),
+        );
+        anyhow::ensure!(indexed.direction.as_deref() == Some("outgoing"));
+        anyhow::ensure!(indexed.signer_account_ids == vec![signer_id.to_string()]);
+        anyhow::ensure!(TransactionSummary::from(&indexed) == verified);
+        let mut mixed = raw.clone();
+        mixed
+            .pointer_mut("/Public/message")
+            .and_then(Value::as_object_mut)
+            .context("missing public message")?
+            .insert("instruction_data".to_owned(), serde_json::json!([2]));
+        anyhow::ensure!(verified_indexer_transaction_summary(&mixed, &hash).is_err());
+        *raw.pointer_mut("/Public/message/root/message/0")
+            .context("missing actor message")? = serde_json::json!(0);
+        anyhow::ensure!(verified_indexer_transaction_summary(&raw, &hash).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn v02_witness_preserves_key_encoding_and_instruction_words() -> Result<()> {
+        let account = "CntQ7q2MHGxso9ebbdv6XVYtzhKnGJYHnhYA1V6Aaxg5";
+        let hash = "040ca08767997b8ba33dfe980ed2af8e70c2839e1462fd671e7bd033103693b1";
+        let raw = serde_json::json!({"Public": {
+            "hash": hash,
+            "message": {
+                "program_id": lee::AccountId::new([2; 32]),
+                "account_ids": [account], "nonces": [7], "instruction_data": [0, 123]
+            },
+            "witness_set": {
+                "signatures_and_public_keys": [["00".repeat(64), "eb5mfvncu6xVoGKVzocLBwKb/NstzijZWfKBWxb4F5g="]],
+                "proof": null
+            }
+        }});
+        let summary = verified_indexer_transaction_summary(&raw, hash)?;
+        // Matching content hashes do not turn a bad witness into a valid signature.
+        anyhow::ensure!(summary.raw_signature_valid == Some(false));
+        let indexed = with_account_direction(summarize_indexer_transaction(&raw, 0), account);
+        anyhow::ensure!(indexed.direction.as_deref() == Some("outgoing"));
+        anyhow::ensure!(indexed.signer_account_ids == vec![account]);
+        let report = crate::lez::inspect_transaction_summary_with_idl(
+            &summary,
+            r#"{"instructions":[{"name":"set","args":[{"name":"amount","type":"u32"}]}]}"#,
+        )?;
+        let decoded = report
+            .decoded_instruction
+            .context("missing legacy instruction")?;
+        anyhow::ensure!(decoded.args.first().map(|field| field.value.as_str()) == Some("123"));
+        anyhow::ensure!(decoded.program_id == "02".repeat(32));
+        Ok(())
+    }
+
+    #[test]
+    fn v02_private_and_deployment_hashes_cover_proof_and_bytecode() -> Result<()> {
+        let hash = "90b5784f84a3e7a1c46bb08aa8da2a0a0b47dfb81ba114262f74b5cd8da5eadb";
+        let mut private = serde_json::json!({"PrivacyPreserving": {
+            "hash": hash,
+            "message": {
+                "public_account_ids": [lee::AccountId::new([1; 32])],
+                "nonces": [7],
+                "public_post_states": [{
+                    "program_owner": lee::AccountId::new([2; 32]),
+                    "balance": 5, "data": "AQI=", "nonce": 8
+                }],
+                "encrypted_private_post_states": [{"ciphertext": "AwQ=", "epk": "BQY=", "view_tag": 7}],
+                "new_commitments": [BASE64_STANDARD.encode([3; 32])],
+                "new_nullifiers": [[BASE64_STANDARD.encode([4; 32]), BASE64_STANDARD.encode([5; 32])]],
+                "block_validity_window": [1, 42], "timestamp_validity_window": [null, null]
+            },
+            "witness_set": {"signatures_and_public_keys": [], "proof": "AQID"}
+        }});
+        let summary = verified_indexer_transaction_summary(&private, hash)?;
+        anyhow::ensure!(summary.account_ids == vec![lee::AccountId::new([1; 32]).to_string()]);
+        anyhow::ensure!(summary.nonces == vec!["7"]);
+        for proof in [serde_json::json!("AA=="), Value::Null] {
+            *private
+                .pointer_mut("/PrivacyPreserving/witness_set/proof")
+                .context("missing proof")? = proof;
+            anyhow::ensure!(verified_indexer_transaction_summary(&private, hash).is_err());
+        }
+        let hash = "fb39ba6662126daedefd13a832f1878ef1cc49354fe8c99808f156ca6355bc35";
+        let mut deployment = serde_json::json!({"ProgramDeployment": {
+            "hash": hash, "message": {"bytecode": "AQIDBA=="}
+        }});
+        anyhow::ensure!(
+            verified_indexer_transaction_summary(&deployment, hash)?.bytecode_len == Some(4)
+        );
+        *deployment
+            .pointer_mut("/ProgramDeployment/message/bytecode")
+            .context("missing bytecode")? = serde_json::json!("AQID");
+        anyhow::ensure!(verified_indexer_transaction_summary(&deployment, hash).is_err());
         Ok(())
     }
 

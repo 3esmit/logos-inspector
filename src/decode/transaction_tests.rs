@@ -670,3 +670,80 @@ fn decode_instruction_words_with_idl_uses_explicit_external_variant_indices() {
         assert_eq!(report.remaining_words, Vec::<u32>::new());
     }
 }
+
+#[test]
+fn decodes_current_sdk_native_transfer_as_a_borsh_actor_message() -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use lee::{Actor, Authority, PublicTransaction, native_token, public_transaction};
+    let receiver = Actor::native_balance(AccountId::new([7; 32]));
+    let recipient = AccountId::new([9; 32]);
+    let message = public_transaction::Message::try_new(
+        receiver,
+        [(receiver, Authority::None)],
+        std::collections::BTreeMap::new(),
+        native_token::Message::Transfer {
+            to: recipient,
+            amount: u128::MAX,
+        },
+    )?;
+    let transaction = common::transaction::LeeTransaction::Public(PublicTransaction::new(
+        message,
+        public_transaction::WitnessSet::from_raw_parts(Vec::new()),
+    ));
+    let summary = crate::lez::summarize_transaction(&transaction);
+    ensure!(
+        summary.instruction_data.is_empty(),
+        "actor transfer also contained instruction words"
+    );
+    ensure!(summary.message_bytes.as_ref().map(Vec::len) == Some(49));
+    let idl = r#"{
+        "name": "native_token",
+        "instructions": [{
+            "name": "transfer",
+            "args": [
+                {"name": "to", "type": "account_id"},
+                {"name": "amount", "type": "u128"}
+            ]
+        }]
+    }"#;
+    let report = crate::lez::inspect_transaction_summary_with_idl(&summary, idl)?
+        .decoded_instruction
+        .ok_or_else(|| anyhow::anyhow!("missing actor message"))?;
+    ensure!(report.program_id == native_token::NATIVE_TOKEN_PROGRAM_ID.to_string());
+    ensure!(report.instruction == "transfer");
+    ensure!(
+        report.decode_error.is_none(),
+        "transfer failed to decode: {:?}",
+        report.decode_error
+    );
+    ensure!(
+        report.args
+            == vec![
+                DecodedField {
+                    path: "to: account_id".to_owned(),
+                    value: recipient.to_string()
+                },
+                DecodedField {
+                    path: "amount: u128".to_owned(),
+                    value: u128::MAX.to_string()
+                }
+            ]
+    );
+
+    let mut mixed = summary.clone();
+    mixed.instruction_data = vec![0];
+    ensure!(
+        crate::lez::inspect_transaction_summary_with_idl(&mixed, idl).is_err(),
+        "accepted both actor message bytes and instruction words"
+    );
+    let mut trailing = summary;
+    trailing.message_bytes.get_or_insert_default().push(0);
+    let malformed = crate::lez::inspect_transaction_summary_with_idl(&trailing, idl)?
+        .decoded_instruction
+        .ok_or_else(|| anyhow::anyhow!("missing partial actor decode"))?;
+    ensure!(
+        malformed.decode_error.is_some(),
+        "accepted trailing actor message bytes"
+    );
+    Ok(())
+}

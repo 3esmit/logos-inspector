@@ -110,18 +110,28 @@ pub(super) fn select_transaction_decode_session(args: Value) -> Result<Value> {
 
 pub(super) fn decode_instruction(args: Value) -> Result<Value> {
     let args = Args::new(args)?;
-    let words: Vec<u32> = serde_json::from_value(
-        args.value(1)
-            .cloned()
-            .context("instruction words are required")?,
-    )
-    .context("failed to parse instruction words")?;
+    let payload = args.value(1).context("instruction data is required")?;
     let accounts: Vec<String> = serde_json::from_value(
         args.value(3)
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new())),
     )
     .context("failed to parse instruction accounts")?;
+    if let Some(object) = payload.as_object() {
+        let message = object
+            .get("messageHex")
+            .and_then(Value::as_str)
+            .context("actor messageHex is required")?;
+        anyhow::ensure!(object.len() == 1, "unexpected actor message fields");
+        return to_value(crate::decode::decode_actor_message(
+            args.string(2, "IDL JSON")?,
+            args.string(0, "program account")?,
+            &hex::decode(message).context("invalid actor message hex")?,
+            &accounts,
+        )?);
+    }
+    let words: Vec<u32> =
+        serde_json::from_value(payload.clone()).context("failed to parse instruction words")?;
     to_value(decode_instruction_words_with_idl(
         args.string(2, "IDL JSON")?,
         args.string(0, "program id")?,

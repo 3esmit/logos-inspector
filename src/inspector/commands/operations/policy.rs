@@ -121,7 +121,7 @@ fn push_input(inputs: &mut Vec<AffectedInput>, key: &'static str, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::json;
 
     use super::*;

@@ -14,6 +14,7 @@ TestCase {
         property string walletSendFrom: "from"
         property string walletSendAmount: "5"
         property string walletSendTo: "to"
+        property string walletSendToInitialKey: ""
         property string walletSendToKeys: ""
         property string walletSendToNpk: ""
         property string walletSendToVpk: ""
@@ -28,6 +29,7 @@ TestCase {
         model.walletSendFrom = "from"
         model.walletSendAmount = "5"
         model.walletSendTo = "to"
+        model.walletSendToInitialKey = ""
         model.walletSendToKeys = ""
         model.walletSendToNpk = ""
         model.walletSendToVpk = ""
@@ -44,6 +46,15 @@ TestCase {
         verify(WalletCommand.sendReady(model))
 
         model.walletSendToVpk = ""
+        verify(!WalletCommand.sendReady(model))
+    }
+
+    function test_initial_key_is_an_exclusive_recipient() {
+        model.walletSendToInitialKey = "aa01"
+        verify(!WalletCommand.sendReady(model))
+        model.walletSendTo = ""
+        verify(WalletCommand.sendReady(model))
+        model.walletSendToNpk = "npk"
         verify(!WalletCommand.sendReady(model))
     }
 

@@ -5,7 +5,6 @@ use std::sync::{
 
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use common::block::{BedrockStatus, Block};
 
 use super::*;
 
@@ -313,9 +312,13 @@ async fn copied_legacy_block_never_becomes_rpc_reported_identity() -> Result<()>
 #[tokio::test]
 async fn legacy_attestation_allows_bedrock_status_only_difference() -> Result<()> {
     let anchor_bytes = fixture_block_bytes()?;
-    let mut candidate = borsh::from_slice::<Block>(&anchor_bytes)?;
-    candidate.bedrock_status = BedrockStatus::Pending;
-    let candidate_bytes = borsh::to_vec(&candidate)?;
+    let mut candidate_bytes = anchor_bytes.clone();
+    // Bedrock status is the final Borsh enum discriminant in the v0.2 fixture.
+    let status = candidate_bytes
+        .last_mut()
+        .ok_or_else(|| anyhow::anyhow!("empty fixture"))?;
+    ensure!(*status == 2, "expected a finalized fixture");
+    *status = 0; // Pending
     let transport = Arc::new(AttestationTransport::new(
         Err(probe_failure(ChannelSourceFailureKind::Unsupported)),
         Ok(Some(candidate_bytes)),
@@ -445,18 +448,9 @@ async fn missing_legacy_candidate_is_incomplete() -> Result<()> {
 #[tokio::test]
 async fn legacy_candidate_mismatch_and_tampering_are_protocol_failures() -> Result<()> {
     let anchor_bytes = fixture_block_bytes()?;
-    let mut signature_mismatch = borsh::from_slice::<Block>(&anchor_bytes)?;
-    let Some(first_signature_byte) = signature_mismatch.header.signature.value.first_mut() else {
-        anyhow::bail!("signature fixture was unexpectedly empty");
-    };
-    *first_signature_byte ^= 1;
-
-    let mut tampered = borsh::from_slice::<Block>(&anchor_bytes)?;
-    tampered.header.timestamp = tampered.header.timestamp.saturating_add(1);
-
     for candidate in [
-        borsh::to_vec(&signature_mismatch)?,
-        borsh::to_vec(&tampered)?,
+        tamper_legacy_header(&anchor_bytes, LEGACY_SIGNATURE_OFFSET)?,
+        tamper_legacy_header(&anchor_bytes, LEGACY_TIMESTAMP_OFFSET)?,
     ] {
         let transport = Arc::new(AttestationTransport::new(
             Err(probe_failure(ChannelSourceFailureKind::Unsupported)),
@@ -767,11 +761,10 @@ async fn persisted_legacy_proof_rejects_exact_field_mismatch_and_tampering() -> 
         );
     }
 
-    let mut tampered = borsh::from_slice::<Block>(&bytes)?;
-    tampered.header.timestamp = tampered.header.timestamp.saturating_add(1);
+    let tampered = tamper_legacy_header(&bytes, LEGACY_TIMESTAMP_OFFSET)?;
     let transport = Arc::new(AttestationTransport::new(
         Err(probe_failure(ChannelSourceFailureKind::Unsupported)),
-        Ok(Some(borsh::to_vec(&tampered)?)),
+        Ok(Some(tampered)),
     ));
     let (stage, result) = sequencer_identity(transport, rpc_target(), Some(proof)).await;
     let Err(error) = result else {
@@ -927,6 +920,20 @@ fn rpc_target() -> ChannelSourceTarget {
     }
 }
 
+// The v0.2 Borsh header begins with the block id, parent hash, hash,
+// timestamp and signature, in that order.
+const LEGACY_TIMESTAMP_OFFSET: usize = 8 + 32 + 32;
+const LEGACY_SIGNATURE_OFFSET: usize = LEGACY_TIMESTAMP_OFFSET + 8;
+
+fn tamper_legacy_header(bytes: &[u8], offset: usize) -> Result<Vec<u8>> {
+    let mut tampered = bytes.to_vec();
+    let byte = tampered
+        .get_mut(offset)
+        .ok_or_else(|| anyhow::anyhow!("truncated fixture header"))?;
+    *byte ^= 1;
+    Ok(tampered)
+}
+
 fn fixture_block_bytes() -> Result<Vec<u8>> {
     Ok(BASE64_STANDARD.decode(TESTNET_LEGACY_BLOCK_1234)?)
 }
@@ -945,7 +952,7 @@ fn legacy_anchor(
 }
 
 fn finalized_basis(block_bytes: &[u8]) -> Result<SequencerAttestationBasis> {
-    let block = borsh::from_slice::<Block>(block_bytes)?;
+    let block = crate::lez::decode_sequencer_block_bytes(block_bytes)?;
     Ok(SequencerAttestationBasis::UserTrustedFinalizedL1Evidence(
         Box::new(FinalizedL1EvidenceBasis {
             network_scope: crate::inspection::NetworkScope::GenesisId {
@@ -956,20 +963,20 @@ fn finalized_basis(block_bytes: &[u8]) -> Result<SequencerAttestationBasis> {
             l1_block_id: "3".repeat(64),
             transaction_hash: "4".repeat(64),
             operation_index: 5,
-            l2_block_id: block.header.block_id,
-            l2_header_hash: block.header.hash.to_string(),
-            l2_signature: block.header.signature.to_string(),
+            l2_block_id: block.block_id,
+            l2_header_hash: block.hash.to_string(),
+            l2_signature: block.signature.unwrap_or_default(),
         }),
     ))
 }
 
 fn persisted_legacy_proof(bytes: &[u8]) -> Result<SequencerPersistedLegacyProof> {
-    let block = borsh::from_slice::<Block>(bytes)?;
+    let block = crate::lez::decode_sequencer_block_bytes(bytes)?;
     Ok(SequencerPersistedLegacyProof {
         expected_channel_id: "8".repeat(64),
-        l2_block_id: block.header.block_id,
-        l2_header_hash: block.header.hash.to_string(),
-        l2_signature: block.header.signature.to_string(),
+        l2_block_id: block.block_id,
+        l2_header_hash: block.hash.to_string(),
+        l2_signature: block.signature.unwrap_or_default(),
     })
 }
 

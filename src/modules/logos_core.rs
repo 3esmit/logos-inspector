@@ -93,6 +93,36 @@ pub struct LogosCoreOutput {
     pub stderr: Option<String>,
 }
 
+pub(crate) fn module_signature_matches(published: &str, expected: &str) -> bool {
+    if published == expected {
+        return true;
+    }
+
+    // Universal modules publish LIDL types. Match the signed integer and bool
+    // spellings as-is and translate only whole QString parameters to tstr.
+    let Some((name, expected_parameters)) =
+        expected.strip_suffix(')').and_then(|s| s.split_once('('))
+    else {
+        return false;
+    };
+    let Some(published_parameters) = published
+        .strip_prefix(name)
+        .and_then(|s| s.strip_prefix('('))
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    published_parameters
+        .split(',')
+        .eq(expected_parameters.split(',').map(|parameter| {
+            if parameter == "QString" {
+                "tstr"
+            } else {
+                parameter
+            }
+        }))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogoscoreModuleMethod {
     name: String,
@@ -118,7 +148,7 @@ impl LogoscoreModuleDiscovery {
                 self.module
             );
         };
-        if found.signature != signature {
+        if !module_signature_matches(&found.signature, signature) {
             bail!(
                 "logoscore module `{}` method `{method}` signature mismatch: expected `{signature}`, found `{}`",
                 self.module,
@@ -162,11 +192,9 @@ impl LogoscoreModuleDiscovery {
     }
 
     pub(crate) fn require_event(&self, event: &str, signature: &str) -> Result<()> {
-        if self
-            .events
-            .iter()
-            .any(|candidate| candidate.name == event && candidate.signature == signature)
-        {
+        if self.events.iter().any(|candidate| {
+            candidate.name == event && module_signature_matches(&candidate.signature, signature)
+        }) {
             return Ok(());
         }
         bail!(
@@ -8285,7 +8313,7 @@ esac
         let call = ModuleCall::new(
             ModuleTransportKind::LogoscoreCli,
             "blockchain_module",
-            "get_finalized_blocks_range",
+            "get_blocks",
             args.clone(),
         )?;
         let control = ModuleCallControl::new(
@@ -9012,6 +9040,43 @@ esac
         let discovery = module_discovery("storage_module", &modules, &info)?;
 
         discovery.require_method("init", "init(QString)")
+    }
+
+    #[test]
+    fn module_discovery_matches_published_lidl_lifecycle_signatures() -> Result<()> {
+        let modules = json!([{"name": "blockchain_module", "status": "loaded"}]);
+        let info = json!({
+            "name": "blockchain_module",
+            "methods": [
+                {"isInvokable": true, "name": "start", "signature": "start(tstr,tstr)"}
+            ],
+            "events": [{"name": "nodeChanged", "signature": "nodeChanged(tstr)"}]
+        });
+        let discovery = module_discovery("blockchain_module", &modules, &info)?;
+
+        discovery.require_method("start", "start(QString,QString)")?;
+        discovery.require_event("nodeChanged", "nodeChanged(QString)")?;
+        for signature in [
+            "restart(QString,QString)",
+            "start(QString)",
+            "start(QString,bool)",
+        ] {
+            anyhow::ensure!(
+                discovery.require_method("start", signature).is_err(),
+                "module discovery accepted incompatible signature {signature}"
+            );
+        }
+        anyhow::ensure!(
+            discovery
+                .require_event("nodeChanged", "nodeChanged(QVariant)")
+                .is_err(),
+            "module discovery accepted nodeChanged(QVariant)"
+        );
+        anyhow::ensure!(!module_signature_matches(
+            "start(tstr,QString)",
+            "start(QString,QString)"
+        ));
+        Ok(())
     }
 
     #[test]
