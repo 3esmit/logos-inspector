@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::json;
 
 use super::*;
@@ -53,8 +53,8 @@ struct ScriptedState {
     blocks_by_id: BTreeMap<(String, u64), VecDeque<Script<Option<NormalizedL2Block>>>>,
     blocks_by_hash: BTreeMap<String, VecDeque<Script<Option<NormalizedL2Block>>>>,
     transactions: BTreeMap<String, VecDeque<Script<Option<TransactionSummary>>>>,
-    current_accounts: BTreeMap<String, VecDeque<Script<L2AccountValue>>>,
-    accounts_at_block: BTreeMap<(String, u64), VecDeque<Script<L2AccountValue>>>,
+    current_accounts: BTreeMap<String, VecDeque<Script<Option<L2AccountValue>>>>,
+    accounts_at_block: BTreeMap<(String, u64), VecDeque<Script<Option<L2AccountValue>>>>,
     activities: BTreeMap<String, VecDeque<Script<Vec<L2AccountActivityRow>>>>,
     programs: BTreeMap<String, VecDeque<Script<Vec<ProgramIdEntry>>>>,
     proofs: BTreeMap<String, VecDeque<Script<CommitmentProof>>>,
@@ -175,7 +175,7 @@ impl SequencerL2SourceAdapter for ScriptedSequencerAdapter {
         &'a self,
         source: SequencerL2Source,
         account_id: String,
-    ) -> L2SourceFuture<'a, L2AccountValue> {
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>> {
         let source_id = source.source_id().to_owned();
         let result = self.scripts.take(
             format!("current_account:{source_id}:{account_id}"),
@@ -280,12 +280,25 @@ impl IndexerL2SourceAdapter for ScriptedIndexerAdapter {
         Box::pin(async move { result })
     }
 
+    fn current_account<'a>(
+        &'a self,
+        source: IndexerL2Source,
+        account_id: String,
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>> {
+        let source_id = source.source_id().to_owned();
+        let result = self.scripts.take(
+            format!("current_account:{source_id}:{account_id}"),
+            |state| state.current_accounts.get_mut(&source_id)?.pop_front(),
+        );
+        Box::pin(async move { result })
+    }
+
     fn account_at_block<'a>(
         &'a self,
         source: IndexerL2Source,
         account_id: String,
         block_id: u64,
-    ) -> L2SourceFuture<'a, L2AccountValue> {
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>> {
         let source_id = source.source_id().to_owned();
         let key = (source_id.clone(), block_id);
         let result = self.scripts.take(
@@ -1083,8 +1096,8 @@ async fn provisional_account_retries_moving_head_once() -> Result<()> {
             .entry(sequencer_id())
             .or_default()
             .extend([
-                Ok(account(&canonical_account, "1")),
-                Ok(account(&canonical_account, "2")),
+                Ok(Some(account(&canonical_account, "1"))),
+                Ok(Some(account(&canonical_account, "2"))),
             ]);
     })?;
     let report = scripted_router(adapter)
@@ -1113,6 +1126,143 @@ async fn provisional_account_retries_moving_head_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn module_account_brackets_latest_and_refuses_historical_queries() -> Result<()> {
+    let (mut facts, mut config) = facts(true, false);
+    config.indexer_source.as_mut().context("indexer")?.target = ChannelSourceTarget::Module {
+        module_id: "lez_indexer_module".to_owned(),
+    };
+    facts.configs = vec![config.clone()];
+    facts.observations = runtime_observations(&config);
+    let id = crate::parse_account_id(&identity('4'))?.to_string();
+    let scripts = Arc::new(ScriptedAdapter::default());
+    scripts.edit(|state| {
+        state.heads.entry(indexer_id()).or_default().extend([
+            Ok(Some(block(10, 'a'))),
+            Ok(Some(block(11, 'b'))),
+            Ok(Some(block(11, 'b'))),
+            Ok(Some(block(11, 'b'))),
+        ]);
+        state
+            .current_accounts
+            .entry(indexer_id())
+            .or_default()
+            .extend([Ok(Some(account(&id, "1"))), Ok(Some(account(&id, "2")))]);
+    })?;
+    let router = scripted_router(scripts);
+    let query = |snapshot| {
+        request(
+            &config,
+            ZoneL2AccountQuery {
+                account_id: id.clone(),
+                snapshot,
+                exact_source_id: None,
+            },
+        )
+    };
+    let report = router
+        .account(&facts, query(ZoneL2AccountSnapshot::Finalized))
+        .await?;
+    let L2ReadOutcome::Found { value } = report.data else {
+        bail!("module account missing")
+    };
+    ensure!(value.account.nonce == "2");
+    ensure!(value.anchor.context("missing finalized head")?.block_id == 11);
+    let failure = router
+        .account(
+            &facts,
+            query(ZoneL2AccountSnapshot::Historical {
+                block_id: 11,
+                block_hash: identity('b'),
+            }),
+        )
+        .await
+        .err()
+        .context("historical query should be unsupported")?;
+    ensure!(failure.code == L2ReadErrorCode::SourceCapabilityUnavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn absent_rpc_accounts_are_not_found_and_never_cached() -> Result<()> {
+    let (facts, config) = facts(true, true);
+    let adapter = Arc::new(ScriptedAdapter::default());
+    adapter.edit(|state| {
+        state
+            .heads
+            .entry(sequencer_id())
+            .or_default()
+            .extend([Ok(Some(block(7, '7'))), Ok(Some(block(7, '7')))]);
+        state
+            .current_accounts
+            .entry(sequencer_id())
+            .or_default()
+            .push_back(Ok(None));
+        state
+            .heads
+            .entry(indexer_id())
+            .or_default()
+            .push_back(Ok(Some(block(7, '7'))));
+        state
+            .blocks_by_id
+            .entry((indexer_id(), 7))
+            .or_default()
+            .extend([Ok(Some(block(7, '7'))), Ok(Some(block(7, '7')))]);
+        state
+            .accounts_at_block
+            .entry((indexer_id(), 7))
+            .or_default()
+            .extend([Ok(None), Ok(None), Ok(None)]);
+    })?;
+    let router = scripted_router(adapter.clone());
+    let history = ZoneL2AccountSnapshot::Historical {
+        block_id: 7,
+        block_hash: identity('7'),
+    };
+    for snapshot in [
+        ZoneL2AccountSnapshot::Provisional,
+        ZoneL2AccountSnapshot::Finalized,
+        history.clone(),
+        history,
+    ] {
+        let report = router
+            .account(
+                &facts,
+                request(
+                    &config,
+                    ZoneL2AccountQuery {
+                        account_id: identity('4'),
+                        snapshot,
+                        exact_source_id: None,
+                    },
+                ),
+            )
+            .await?;
+        ensure!(
+            matches!(report.data, L2ReadOutcome::NotFound),
+            "unexpected result for absent account: {:?}",
+            report.data
+        );
+        let attempt = report
+            .route
+            .attempts
+            .first()
+            .context("missing route attempt")?;
+        ensure!(attempt.outcome == L2RouteAttemptOutcome::NotFound);
+        ensure!(attempt.contribution == L2RouteContribution::None);
+        ensure!(attempt.retrieval == L2Retrieval::Live);
+    }
+    ensure!(
+        adapter
+            .calls()?
+            .iter()
+            .filter(|call| call.starts_with("account_at:"))
+            .count()
+            == 3
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn historical_account_cache_keeps_exact_anchor() -> Result<()> {
     let (facts, config) = facts(true, false);
     let account_id = identity('4');
@@ -1129,7 +1279,7 @@ async fn historical_account_cache_keeps_exact_anchor() -> Result<()> {
             .accounts_at_block
             .entry((indexer_id(), 7))
             .or_default()
-            .push_back(Ok(account(&canonical_account, "9")));
+            .push_back(Ok(Some(account(&canonical_account, "9"))));
     })?;
     let router = scripted_router(adapter);
     for expected in [L2Retrieval::Live, L2Retrieval::MemoryCache] {
@@ -1937,6 +2087,8 @@ fn transaction(hash: char) -> TransactionSummary {
         account_ids: Vec::new(),
         nonces: Vec::new(),
         instruction_data: Vec::new(),
+        program_account_id: None,
+        message_bytes: None,
         bytecode_len: None,
         raw_signature_valid: None,
         message_prehash: None,
@@ -1956,6 +2108,7 @@ fn registered_idl_entry(program_id: &str, name: &str, json: &str) -> RegisteredI
 
 fn account(account_id: &str, nonce: &str) -> L2AccountValue {
     L2AccountValue {
+        account: serde_json::Value::Null,
         account_id: account_id.to_owned(),
         account_id_base58: account_id.to_owned(),
         account_id_hex: identity('4'),
@@ -1979,6 +2132,8 @@ fn activity(index: usize, hash: char) -> L2AccountActivityRow {
         signer_account_ids: Vec::new(),
         nonces: Vec::new(),
         instruction_data: Vec::new(),
+        program_account_id: None,
+        message_bytes: None,
         transfer_outputs: Vec::new(),
         bytecode_len: None,
     }

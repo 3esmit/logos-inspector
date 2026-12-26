@@ -9,13 +9,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    modules::logos_core::{LogoscoreCliRuntime, normalize_module_call_value},
+    modules::logos_core::{
+        LogoscoreCliRuntime, module_signature_matches, normalize_module_call_value,
+    },
     support::{command_runner::CommandControl, time::now_millis},
 };
 
 use super::{
     LocalNodeActionRequest, LocalNodeOperationReport, LocalNodeReport, LocalNodeStatus,
-    LocalNodeSummary, NodeAction, NodeKind, runtime::LogoscoreRuntimeProfile,
+    LocalNodeSummary, NodeAction, NodeKind, runtime::LogoscoreRuntimeProfile, storage_liveness,
 };
 
 const ATTACHED_NODES: [AttachedNodeSpec; 3] = [
@@ -93,7 +95,11 @@ pub(super) fn overlay_report(
         };
         let observation = inspect_node(&client, spec);
         let (config_path, initialization_configuration_ready) =
-            attached_initialization_configuration(runtime, spec.kind);
+            if matches!(observation, Ok(AttachedObservation::StorageRunning(_))) {
+                (None, None)
+            } else {
+                attached_initialization_configuration(runtime, spec.kind)
+            };
         overlay_node(
             node,
             spec,
@@ -199,11 +205,17 @@ pub(super) fn apply(
     }))
 }
 
+enum AttachedObservation {
+    Managed(ManagedNodeSnapshot),
+    StorageRunning(bool),
+    Unsupported,
+}
+
 fn overlay_node(
     node: &mut LocalNodeStatus,
     spec: AttachedNodeSpec,
     version: &str,
-    observation: Result<Option<ManagedNodeSnapshot>>,
+    observation: Result<AttachedObservation>,
     config_path: Option<String>,
     initialization_configuration_ready: Option<bool>,
 ) {
@@ -219,7 +231,7 @@ fn overlay_node(
     node.package_version = Some(version.to_owned());
     node.process_id = None;
     match observation {
-        Ok(Some(snapshot)) => {
+        Ok(AttachedObservation::Managed(snapshot)) => {
             node.install_state = if snapshot.state == ManagedNodeState::Uninitialized {
                 "needs_configuration"
             } else {
@@ -243,7 +255,10 @@ fn overlay_node(
                 node.initialization_configuration_ready == Some(true),
             );
         }
-        Ok(None) => {
+        Ok(AttachedObservation::StorageRunning(running)) => {
+            storage_liveness::project(node, running);
+        }
+        Ok(AttachedObservation::Unsupported) => {
             node.install_state = "needs_configuration".to_owned();
             node.run_state = "unknown".to_owned();
             node.available_actions.clear();
@@ -463,12 +478,20 @@ fn node_snapshot(
 fn inspect_node(
     client: &impl AttachedModuleClient,
     spec: AttachedNodeSpec,
-) -> Result<Option<ManagedNodeSnapshot>> {
+) -> Result<AttachedObservation> {
     let metadata = client.module_info(spec.module)?;
-    if !supports_v1_lifecycle(&metadata) {
-        return Ok(None);
+    if supports_v1_lifecycle(&metadata) {
+        return node_snapshot(client, spec, None).map(AttachedObservation::Managed);
     }
-    node_snapshot(client, spec, None).map(Some)
+    if spec.kind == NodeKind::Storage && storage_liveness::supported(&metadata) {
+        return client
+            .call(spec.module, storage_liveness::METHOD, &[], None)
+            .ok()
+            .and_then(storage_liveness::running)
+            .map(AttachedObservation::StorageRunning)
+            .context("Storage isRunning() did not confirm liveness");
+    }
+    Ok(AttachedObservation::Unsupported)
 }
 
 fn loaded_module_versions(
@@ -506,7 +529,10 @@ fn metadata_has_method(metadata: &Value, method: &str, signature: &str) -> bool 
         .is_some_and(|methods| {
             methods.iter().any(|candidate| {
                 candidate.get("name").and_then(Value::as_str) == Some(method)
-                    && candidate.get("signature").and_then(Value::as_str) == Some(signature)
+                    && candidate
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|published| module_signature_matches(published, signature))
                     && candidate.get("isInvokable").and_then(Value::as_bool) != Some(false)
             })
         })
@@ -519,7 +545,10 @@ fn metadata_has_event(metadata: &Value, event: &str, signature: &str) -> bool {
         .is_some_and(|events| {
             events.iter().any(|candidate| {
                 candidate.get("name").and_then(Value::as_str) == Some(event)
-                    && candidate.get("signature").and_then(Value::as_str) == Some(signature)
+                    && candidate
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|published| module_signature_matches(published, signature))
             })
         })
 }
@@ -813,6 +842,7 @@ mod tests {
         state: Mutex<ManagedNodeState>,
         sequence: Mutex<u64>,
         v1: bool,
+        storage_running: Option<bool>,
     }
 
     impl RecordingClient {
@@ -822,6 +852,7 @@ mod tests {
                 state: Mutex::new(ManagedNodeState::Running),
                 sequence: Mutex::new(3),
                 v1: true,
+                storage_running: None,
             }
         }
 
@@ -831,6 +862,7 @@ mod tests {
                 state: Mutex::new(ManagedNodeState::Uninitialized),
                 sequence: Mutex::new(0),
                 v1: true,
+                storage_running: None,
             }
         }
 
@@ -876,8 +908,10 @@ mod tests {
             }))
         }
 
-        fn module_info(&self, _module: &str) -> Result<Value> {
-            let methods = if self.v1 {
+        fn module_info(&self, module: &str) -> Result<Value> {
+            let methods = if self.storage_running.is_some() && module == "storage_module" {
+                vec![json!({"name":"isRunning","signature":"isRunning()","isInvokable":true})]
+            } else if self.v1 {
                 vec![
                     json!({"name": NODE_STATUS_METHOD, "signature": NODE_STATUS_SIGNATURE, "isInvokable": true}),
                     json!({"name": NODE_ACTION_METHOD, "signature": NODE_ACTION_SIGNATURE, "isInvokable": true}),
@@ -910,6 +944,7 @@ mod tests {
                 .find(|spec| spec.module == module)
                 .context("recording client received unknown module")?;
             match method {
+                "isRunning" => Ok(json!(self.storage_running)),
                 NODE_STATUS_METHOD => self.snapshot(spec),
                 NODE_ACTION_METHOD => {
                     let request = args
@@ -1052,6 +1087,34 @@ mod tests {
     }
 
     #[test]
+    fn attached_storage_running_is_read_only() -> Result<()> {
+        let spec = AttachedNodeSpec::for_kind(NodeKind::Storage).context("missing spec")?;
+        for running in [true, false] {
+            let client = RecordingClient {
+                v1: false,
+                storage_running: Some(running),
+                ..RecordingClient::running()
+            };
+            anyhow::ensure!(
+                matches!(inspect_node(&client, spec)?, AttachedObservation::StorageRunning(value) if value == running),
+                "attached Storage did not report isRunning={running}"
+            );
+            for action in [NodeAction::Initialize, NodeAction::Start, NodeAction::Stop] {
+                anyhow::ensure!(
+                    execute_lifecycle_action(&client, spec, action, None, None).is_err(),
+                    "read-only Storage accepted {action:?} with isRunning={running}"
+                );
+            }
+            let calls = client.calls()?;
+            anyhow::ensure!(
+                calls == [(spec.module.to_owned(), "isRunning".to_owned(), Vec::new())],
+                "unexpected calls to read-only Storage: {calls:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v1_metadata_requires_every_contract_member() -> Result<()> {
         let client = RecordingClient {
             v1: false,
@@ -1059,7 +1122,10 @@ mod tests {
         };
         let spec = AttachedNodeSpec::for_kind(NodeKind::Storage).context("missing spec")?;
 
-        anyhow::ensure!(inspect_node(&client, spec)?.is_none());
+        anyhow::ensure!(matches!(
+            inspect_node(&client, spec)?,
+            AttachedObservation::Unsupported
+        ));
         anyhow::ensure!(client.calls()?.is_empty());
         Ok(())
     }

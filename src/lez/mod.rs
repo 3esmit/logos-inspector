@@ -1,6 +1,7 @@
 mod accounts;
 mod block;
 mod indexer;
+mod legacy;
 mod programs;
 mod sequencer;
 mod transactions;
@@ -51,9 +52,11 @@ pub(crate) fn is_evidence_capability_error(error: &anyhow::Error) -> bool {
 pub use accounts::{
     AccountReport, SequencerAccountIdlReport, account_transactions_by_account, sequencer_account,
 };
-pub(crate) use accounts::{indexer_account_report, summarize_account_transaction};
-pub(crate) use block::decode_sequencer_block_bytes;
+pub(crate) use accounts::{
+    indexer_account_report, indexer_module_account_report, summarize_account_transaction,
+};
 pub use block::{BlockSummary, summarize_block};
+pub(crate) use block::{VerifiedBlock, decode_sequencer_block_bytes, sequencer_block_integrity};
 pub use indexer::{
     AccountTransactionSummary, IndexerBlockReport, IndexerStatusReport,
     TransactionTransferOutputSummary, indexer_account_at_block, indexer_block_by_hash,
@@ -82,3 +85,19 @@ pub use transactions::{
 };
 pub(crate) use transfers::transfer_recipient_summaries_from_blocks;
 pub use transfers::{RecipientTransferSummary, TransferActivityPage, TransferRecipientSummary};
+
+#[cfg(test)]
+fn test_public_transaction() -> common::transaction::LeeTransaction {
+    let receiver = lee::Actor::new(lee::AccountId::new([1; 32]), lee::AccountId::new([2; 32]));
+    let message = lee::public_transaction::Message::new_preserialized(
+        receiver,
+        vec![1, 2, 3],
+        [(receiver, lee::Authority::None)],
+        std::collections::BTreeMap::new(),
+        None,
+    );
+    common::transaction::LeeTransaction::Public(lee::PublicTransaction::new(
+        message,
+        lee::public_transaction::WitnessSet::from_raw_parts(Vec::new()),
+    ))
+}

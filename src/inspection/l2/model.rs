@@ -98,6 +98,9 @@ pub struct L2AccountValue {
     pub owner_program_hex: String,
     pub data_hex: String,
     pub existence: L2AccountExistence,
+    // The current account can hold several actors, each with its own state.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub account: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +136,10 @@ pub struct L2AccountActivityRow {
     pub signer_account_ids: Vec<String>,
     pub nonces: Vec<String>,
     pub instruction_data: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_bytes: Option<Vec<u8>>,
     pub transfer_outputs: Vec<TransactionTransferOutputSummary>,
     pub bytecode_len: Option<usize>,
 }

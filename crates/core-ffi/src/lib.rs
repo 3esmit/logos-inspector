@@ -1099,15 +1099,11 @@ impl AsyncState {
         ingress_token: IngressRequestToken,
     ) -> bool {
         let registry = lock(&self.registry);
-        if registry.phase != LifecyclePhase::Open
-            || registry
+        registry.phase == LifecyclePhase::Open
+            && registry
                 .pending
                 .get(&bridge_request_id)
-                .is_none_or(|pending| pending.ingress_token != ingress_token)
-        {
-            return false;
-        }
-        true
+                .is_some_and(|pending| pending.ingress_token == ingress_token)
     }
 
     fn claim_completion(

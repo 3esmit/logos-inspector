@@ -616,6 +616,41 @@ TestCase {
         compare(interaction.previewAccountRows()[1].cells[2].text, "Non-signer")
     }
 
+    function test_actor_preview_binds_header_root_and_private_dependencies() {
+        prepareInstructionFields()
+        fillPublicTransfer()
+        const header = findChild(interaction, "zoneProgramAccountId")
+        const actor = findChild(interaction, "zoneProgramRootAccount")
+        const dependencies = findChild(interaction, "zoneProgramDependencyBinaries")
+        header.text = "Public/header"
+        completeLatestPlan(true, false)
+        compare(execution.idlInstructionDraftRequest.rootAccount, "")
+        actor.text = "recipient"
+        completeLatestPlan(true, false)
+        verify(interaction.setFieldValue("accounts", "sender", "Private/sender-account"))
+        completeLatestPlan(true, true)
+        dependencies.text = " Public/abc=/tmp/one.bin\n\nPublic/def=/tmp/two files.bin "
+        completeLatestPlan(true, true)
+        verify(interaction.previewInstruction() !== null)
+        const preview = gateway.pendingCall("localWalletInstructionPreview")
+        compare(preview.args[0].programAccountId, "Public/header")
+        compare(preview.args[0].rootAccount, "recipient")
+        compare(preview.args[0].dependencyBinaries.join(","), "Public/abc=/tmp/one.bin,Public/def=/tmp/two files.bin")
+        const value = previewValue()
+        value.mode = "private"
+        value.program_account_id = "header"
+        value.root_account = "recipient"
+        value.message_hex = "010203"
+        verify(gateway.completeCall(preview, success(value)))
+        verify(interaction.previewFactRows().some(row => row.value === "010203"))
+        verify(interaction.openConfirmation())
+        verify(interaction.confirmationMessage().includes("Deployed account: header"))
+        verify(interaction.confirmationMessage().includes("Borsh message (hex): 010203"))
+        header.text = "Public/changed"
+        verify(!interaction.previewCurrent())
+        compare(execution.idlInstructionConfirmation, null)
+    }
+
     function test_backend_target_mismatch_retains_receipt_without_wrong_readback() {
         prepareInstructionFields()
         fillPublicTransfer()

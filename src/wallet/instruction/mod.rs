@@ -27,6 +27,12 @@ pub struct LocalWalletInstructionRequest {
     pub idl_json: String,
     #[serde(default, alias = "programIdHex")]
     pub program_id_hex: String,
+    /// Address of the program header. Omit only for legacy RISC0 instructions.
+    #[serde(default, alias = "programAccountId")]
+    pub program_account_id: String,
+    /// Resolved IDL account name for the root actor. Defaults to the first account.
+    #[serde(default, alias = "rootAccount")]
+    pub root_account: String,
     #[serde(default, alias = "programBinary")]
     pub program_binary: String,
     #[serde(default, alias = "dependencyBinaries")]
@@ -52,9 +58,19 @@ pub struct LocalWalletInstructionReport {
     pub program_binary_required: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub program_binary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_payer: Option<String>,
     pub accounts: Vec<ResolvedInstructionAccount>,
     pub args: Vec<ResolvedInstructionArg>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_hex: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instruction_words: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub instruction_words_hex: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_hash: Option<String>,
@@ -183,6 +199,167 @@ mod tests {
     }
 
     #[test]
+    fn actor_preview_binds_the_deployment_root_and_borsh_message() -> Result<()> {
+        let sender = AccountId::new([8; 32]);
+        let program = AccountId::new([9; 32]);
+        let request = json!({
+            "idlJson": json!({
+                "name": "sample",
+                "instructions": [{"name":"reset"}, {
+                    "name": "set_owner",
+                    "variant_index": 1,
+                    "accounts": [
+                        {"name": "sender", "signer": true},
+                        {"name": "target", "pda":{"seeds":[{"kind":"arg","path":"owner"}]}}
+                    ],
+                    "args": [{"name": "owner", "type": "account_id"}, {"name":"value", "type":"u16"}]
+                }]
+            }).to_string(),
+            "programIdHex": "11".repeat(32),
+            "programAccountId": format!("Public/{program}"),
+            "rootAccount": "target",
+            "instruction": "set_owner",
+            "accounts": {"sender": sender.to_string()},
+            "args": {"owner": sender.to_string(), "value":"513"}
+        });
+        let report = local_wallet_instruction_preview(request.clone())?;
+        let target =
+            AccountId::for_public_pda(&program, &lee_core::program::PdaSeed::new(*sender.value()));
+        if report.message_hex != Some(hex::encode(borsh::to_vec(&(1_u8, sender, 513_u16))?))
+            || report.root_account.as_deref() != Some("target")
+            || report.program_account_id != Some(program.to_string())
+            || !report.instruction_words.is_empty()
+            || !report
+                .accounts
+                .iter()
+                .any(|row| row.pda && row.account_id == target.to_string())
+        {
+            bail!("actor preview does not match the selected deployment: {report:?}");
+        }
+        let mut reordered: LocalWalletInstructionRequest = serde_json::from_value(request)?;
+        reordered.root_account.clear();
+        reordered.idl_json = json!({"instructions":[{
+            "name":"set_owner",
+            "accounts":[
+                {"name":"target", "pda":{"seeds":[{"kind":"const", "value":"seed"}]}},
+                {"name":"sender", "signer":true}
+            ]
+        }]})
+        .to_string();
+        let report = local_wallet_instruction_preview(serde_json::to_value(&reordered)?)?;
+        if report.root_account.as_deref() != Some("target") {
+            bail!("actor root must follow the IDL order, including PDAs");
+        }
+        reordered
+            .accounts
+            .insert("sender".to_owned(), format!("{sender}@{program}"));
+        if !prepare_instruction(&reordered)
+            .is_err_and(|error| error.to_string().contains("one deployed program"))
+        {
+            bail!("unsupported cross-program actor was not rejected");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_actor_preview_pins_the_first_signer_and_rejects_unsigned_calls() -> Result<()> {
+        let private = format!("Private/{}", AccountId::new([8; 32]));
+        let public = format!("Public/{}", AccountId::new([7; 32]));
+        let binary = tempfile::NamedTempFile::new()?;
+        let mut request = sample_request(&private);
+        request.accounts.insert("payer".to_owned(), public.clone());
+        request.program_account_id = "33".repeat(32);
+        request.program_binary = binary.path().display().to_string();
+        for (private_signs, public_signs, expected) in [
+            (true, true, Some(private.as_str())),
+            (false, true, Some(public.as_str())),
+            (false, false, None),
+        ] {
+            request.idl_json = json!({"instructions":[{
+                "name":"set_value", "accounts":[
+                    {"name":"target","signer": private_signs},
+                    {"name":"payer","signer": public_signs}
+                ]
+            }]})
+            .to_string();
+            let result = local_wallet_instruction_preview(serde_json::to_value(&request)?);
+            if let Some(payer) = expected {
+                if result?.fee_payer.as_deref() != Some(payer) {
+                    bail!("preview selected an unexpected payer");
+                }
+            } else if !result.is_err_and(|error| error.to_string().contains("signer to pay")) {
+                bail!("unsigned actor call left the fee payer to wallet selection");
+            }
+        }
+        request.program_account_id.clear();
+        if local_wallet_instruction_preview(serde_json::to_value(&request)?)?
+            .fee_payer
+            .is_some()
+        {
+            bail!("legacy private preview must not claim an actor fee payer");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn actor_preview_requires_valid_program_account_and_root() -> Result<()> {
+        let mut request = sample_request(&"22".repeat(32));
+        request.program_account_id = "33".repeat(32);
+        let report = local_wallet_instruction_preview(serde_json::to_value(&request)?)?;
+        if report.root_account.as_deref() != Some("target")
+            || report.message_hex.as_deref() != Some("0007000000")
+        {
+            bail!("unexpected default actor preview: {report:?}");
+        }
+        request.root_account = "missing".to_owned();
+        if prepare_instruction(&request).is_ok() {
+            bail!("accepted an undeclared root actor");
+        }
+        request.program_account_id.clear();
+        if prepare_instruction(&request).is_ok() {
+            bail!("an actor request fell back to the legacy encoding");
+        }
+        request.root_account.clear();
+        request.program_account_id = format!("Private/{}", "33".repeat(32));
+        if prepare_instruction(&request).is_ok() {
+            bail!("accepted a private address as a deployment");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "local-wallet-runtime")]
+    #[tokio::test]
+    async fn image_only_public_submission_fails_before_opening_wallet() -> Result<()> {
+        let request = sample_request(&"22".repeat(32));
+        let prepared = prepare_instruction(&request)?;
+        let result = submit_instruction(std::path::PathBuf::new(), &request, &prepared, None).await;
+        if !result.is_err_and(|error| error.to_string().contains("programAccountId")) {
+            bail!("public submission must require the deployed program account");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "local-wallet-runtime")]
+    #[tokio::test]
+    async fn image_only_private_submission_refuses_current_wallet_before_legacy_helper()
+    -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("wallet_config.json"),
+            br#"{"sequencer":{}}"#,
+        )?;
+        let mut request = sample_request(&format!("Private/{}", "22".repeat(32)));
+        let binary = tempfile::NamedTempFile::new()?;
+        request.program_binary = binary.path().display().to_string();
+        let prepared = prepare_instruction(&request)?;
+        let result = submit_instruction(home.path().to_path_buf(), &request, &prepared, None).await;
+        if !result.is_err_and(|error| error.to_string().contains("programAccountId")) {
+            bail!("current private wallet must require a deployed program account");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn preview_serializes_public_instruction_words() -> Result<()> {
         let account = format!("0x{}", "22".repeat(32));
         let request = serde_json::to_value(sample_request(&account))?;
@@ -264,7 +441,7 @@ mod tests {
 
         let program_id = crate::decode::instruction_codec::program_id_from_hex(&program_id_hex)?;
         let expected_pda = AccountId::for_public_pda(
-            &program_id,
+            &AccountId::from_builtin_program(program_id),
             &lee_core::program::PdaSeed::new(*account_id.value()),
         );
         if report

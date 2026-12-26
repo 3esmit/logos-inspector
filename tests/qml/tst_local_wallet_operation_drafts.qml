@@ -28,6 +28,7 @@ TestCase {
         property string sendToKeys: ""
         property string sendToNpk: ""
         property string sendToVpk: ""
+        property string sendToInitialKey: ""
         property string sendToIdentifier: ""
         property string sendAmount: "42"
         property string publicKeyProbe: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -45,6 +46,7 @@ TestCase {
         walletRoot.createLabel = "Alpha"
         walletRoot.sendFrom = "from-a"
         walletRoot.sendTo = "to-b"
+        walletRoot.sendToInitialKey = ""
         walletRoot.sendToKeys = ""
         walletRoot.sendToNpk = ""
         walletRoot.sendToVpk = ""
@@ -72,6 +74,16 @@ TestCase {
 
         verify(!draft.ok)
         compare(draft.message, "Sender and amount are required.")
+    }
+
+    function test_send_initial_key_is_independent_of_legacy_identifier() {
+        walletRoot.sendToInitialKey = " aa01 "
+        verify(!Drafts.sendTransaction(walletRoot).ok)
+        walletRoot.sendTo = ""
+        const draft = Drafts.sendTransaction(walletRoot)
+        verify(draft.ok)
+        compare(draft.args[1].to_initial_key, "aa01")
+        compare(draft.args[1].to_identifier, undefined)
     }
 
     function test_bedrock_balance_draft_validates_tip_and_builds_query_args() {

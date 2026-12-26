@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,10 @@ pub(super) const OPERATION_DEFINITIONS: &[OperationDefinition] = &[
         "localWalletDeployProgram",
         "Program deploy",
         OperationClass::SigningSubmission,
-    ),
+    )
+    // The loader confirms up to 20 segments and a header sequentially.
+    // Allow one minute per transaction plus one for account preflight.
+    .with_deadline(Duration::from_secs(22 * 60)),
     OperationDefinition::new(
         OperationCommand::Execution(ExecutionCommand::SubmitInstruction),
         "localWalletInstructionSubmit",
@@ -281,7 +284,7 @@ mod tests {
         time::Duration,
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::json;
 
     use super::*;

@@ -156,7 +156,9 @@ pub fn summarize_channel_operations(matches: &[ChannelOperationMatch]) -> Vec<Ch
             if matched.balance.is_some() {
                 entry.balance = matched.balance.clone();
             }
-            if matched.withdraw_threshold.is_some() {
+            if matched.withdraw_threshold.is_some()
+                || matched.operation_type.as_deref() == Some("ChannelConfig")
+            {
                 entry.withdraw_threshold = matched.withdraw_threshold.clone();
             }
             if !matched.key_values.is_empty() || matched.signer.is_some() {
@@ -345,7 +347,7 @@ fn canonical_channel_match(
         DecodedChannelOperationKind::Configuration {
             keys,
             withdraw_threshold,
-        } => (Some(withdraw_threshold), Some(keys.len()), keys, None, None),
+        } => (withdraw_threshold, Some(keys.len()), keys, None, None),
         DecodedChannelOperationKind::Inscription { parent, signer, .. } => (
             None,
             Some(1),

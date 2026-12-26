@@ -62,8 +62,9 @@ constexpr std::array<EventSpec, 22> kEvents = { {
     { "storage_module", "storageUploadDone" },
     { "storage_module", "storageDownloadProgress" },
     { "storage_module", "storageDownloadDone" },
-    { "storage_module", "storageDownloadProgressV2" },
-    { "storage_module", "storageDownloadDoneV2" },
+    // Storage releases without the V2 download contract still provide legacy events.
+    { "storage_module", "storageDownloadProgressV2", false },
+    { "storage_module", "storageDownloadDoneV2", false },
     { "storage_module", "storageDownloadManifestDone" },
     { "storage_module", "storageRemoveDone" },
     { kBlockchainModule, kNewBlockEvent },
@@ -189,7 +190,7 @@ LogosProtocolApi LogosProtocolApi::production() noexcept
 {
     LogosProtocolApi api;
     api.clientCreate = &lp_client_create;
-    api.clientCreateInstance = &lp_client_create_instance;
+    // The official API addresses modules by name and exposes no instance target.
     api.clientDestroy = &lp_client_destroy;
     api.invokeAsync = &lp_invoke_async;
     api.subscribe = &lp_subscribe;

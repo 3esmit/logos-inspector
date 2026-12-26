@@ -35,6 +35,10 @@ use crate::{
             STORAGE_DOWNLOAD_V2_METHOD_SIGNATURE as STORAGE_DOWNLOAD_METHOD_SIGNATURE,
             STORAGE_DOWNLOAD_V2_METHOD_SIGNATURES, is_storage_download_v2_method_signature,
         },
+        storage_upload_contract::{
+            STORAGE_UPLOAD_CANCEL_METHOD, STORAGE_UPLOAD_DONE_EVENT, STORAGE_UPLOAD_METHOD,
+            STORAGE_UPLOAD_SIGNATURE, validate_storage_upload_interface,
+        },
     },
 };
 
@@ -60,9 +64,6 @@ const STORAGE_MODULE_METHODS_METHOD: &str = "getPluginMethods";
 const STORAGE_MODULE_EVENTS_METHOD: &str = "getPluginEvents";
 const STORAGE_DOWNLOAD_CANCEL_METHOD: &str = "downloadCancelV2";
 const STORAGE_DOWNLOAD_DONE_EVENT: &str = "storageDownloadDoneV2";
-const STORAGE_UPLOAD_METHOD: &str = "uploadUrl";
-const STORAGE_UPLOAD_CANCEL_METHOD: &str = "uploadCancel";
-const STORAGE_UPLOAD_DONE_EVENT: &str = "storageUploadDone";
 
 const _: () =
     assert!(STORAGE_DOWNLOAD_CANCEL_TIMEOUT_MS < STORAGE_DOWNLOAD_CANCEL_COMMAND_TIMEOUT_MS);
@@ -578,8 +579,8 @@ fn module_upload_bytes_blocking_controlled(
 
     runtime.require_module_method_controlled(
         super::layer::module_id(),
-        "uploadUrl",
-        "uploadUrl(QString,int)",
+        STORAGE_UPLOAD_METHOD,
+        STORAGE_UPLOAD_SIGNATURE,
         control.clone(),
     )?;
     runtime.require_module_method_controlled(
@@ -599,8 +600,8 @@ fn module_upload_bytes_blocking_controlled(
     let session = logoscore_cli_call_value_controlled_with_runtime(
         runtime,
         super::layer::module_id(),
-        "uploadUrl",
-        &[path, block_size.to_string()],
+        STORAGE_UPLOAD_METHOD,
+        &[path, block_size.to_string(), true.to_string()],
         control.clone(),
     )?;
     let session_id = session
@@ -1117,45 +1118,6 @@ pub(super) async fn host_module_upload_backup_bytes_controlled(
     combine_host_upload_cleanup(result, cleanup)
 }
 
-fn validate_storage_upload_interface(methods: &Value, events: &Value) -> Result<()> {
-    let methods = methods
-        .as_array()
-        .context("Storage module method metadata is not an array")?;
-    let events = events
-        .as_array()
-        .context("Storage module event metadata is not an array")?;
-    for (name, signature) in [
-        (STORAGE_UPLOAD_METHOD, "uploadUrl(QString,int)"),
-        (STORAGE_UPLOAD_CANCEL_METHOD, "uploadCancel(QString)"),
-    ] {
-        anyhow::ensure!(
-            methods.iter().any(|method| {
-                method.get("name").and_then(Value::as_str) == Some(name)
-                    && method.get("signature").and_then(Value::as_str) == Some(signature)
-                    && method.get("isInvokable").and_then(Value::as_bool) == Some(true)
-                    && method
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_none_or(|kind| kind == "method")
-            }),
-            "Storage module does not expose exact method `{signature}`"
-        );
-    }
-    anyhow::ensure!(
-        events.iter().any(|event| {
-            event.get("name").and_then(Value::as_str) == Some(STORAGE_UPLOAD_DONE_EVENT)
-                && event.get("signature").and_then(Value::as_str)
-                    == Some("storageUploadDone(QString)")
-                && event
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_none_or(|kind| kind == "event")
-        }),
-        "Storage module does not expose exact event `storageUploadDone(QString)`"
-    );
-    Ok(())
-}
-
 async fn execute_staged_host_backup_upload(
     transport: &SharedModuleTransport,
     cleanup_transport: &SharedModuleTransport,
@@ -1177,7 +1139,7 @@ async fn execute_staged_host_backup_upload(
         transport,
         ModuleTransportKind::Module,
         STORAGE_UPLOAD_METHOD,
-        vec![json!(path), json!(block_size)],
+        vec![json!(path), json!(block_size), json!(true)],
     )
     .await
     {
@@ -2244,7 +2206,6 @@ fn reject_json_rpc_error(value: &Value, context: &str) -> Result<()> {
 mod tests {
     use std::{
         fs,
-        io::{Read as _, Write as _},
         net::TcpListener,
         path::PathBuf,
         sync::{
@@ -2705,9 +2666,9 @@ mod tests {
 
         fn exact_methods(&self) -> Value {
             let upload_signature = if self.behavior == HostUploadBehavior::WrongInterface {
-                "uploadUrl(QString)"
-            } else {
                 "uploadUrl(QString,int)"
+            } else {
+                "uploadUrl(tstr,int,bool)"
             };
             json!([
                 {
@@ -2720,7 +2681,7 @@ mod tests {
                     "type": "method",
                     "isInvokable": true,
                     "name": STORAGE_UPLOAD_CANCEL_METHOD,
-                    "signature": "uploadCancel(QString)"
+                    "signature": "uploadCancel(tstr)"
                 }
             ])
         }
@@ -2740,6 +2701,10 @@ mod tests {
             anyhow::ensure!(
                 call.args().get(1).and_then(Value::as_i64) == Some(65_536),
                 "fake host upload block size drifted"
+            );
+            anyhow::ensure!(
+                call.args().len() == 3 && call.args().get(2) == Some(&json!(true)),
+                "remote upload must advertise the file"
             );
             let metadata = fs::symlink_metadata(&path)?;
             anyhow::ensure!(
@@ -2834,7 +2799,7 @@ mod tests {
                 STORAGE_MODULE_EVENTS_METHOD => Ok(json!([{
                     "type": "event",
                     "name": STORAGE_UPLOAD_DONE_EVENT,
-                    "signature": "storageUploadDone(QString)"
+                    "signature": "storageUploadDone(tstr)"
                 }])),
                 STORAGE_UPLOAD_METHOD => self.upload_call(&call),
                 STORAGE_UPLOAD_CANCEL_METHOD => {
@@ -3183,7 +3148,7 @@ mod tests {
         anyhow::ensure!(
             interface_error
                 .to_string()
-                .contains("uploadUrl(QString,int)"),
+                .contains("uploadUrl(tstr,int,bool)"),
             "wrong upload interface returned unrelated error: {interface_error:#}"
         );
         anyhow::ensure!(

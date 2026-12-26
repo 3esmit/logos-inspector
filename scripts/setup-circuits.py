@@ -19,10 +19,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
 from build_artifacts import (
+    CIRCUIT_BUNDLES,
     circuit_artifact_name,
     circuit_artifact_url,
     circuit_target_by_platform,
-    circuits_release,
+    circuit_cache_root,
     load_catalog,
 )
 
@@ -32,12 +33,12 @@ DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "logos-blockchain-circuits"
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Install Logos blockchain circuits")
-    parser.add_argument("version", nargs="?")
+    parser.add_argument("version", nargs="?", help="install one pinned release (default: all)")
     parser.add_argument("install_dir", nargs="?")
     parser.add_argument(
         "--install-dir",
         dest="install_dir_option",
-        help="installation directory; keeps version optional",
+        help="cache root for versioned installs (default: platform cache)",
     )
     parser.add_argument(
         "--cache-dir",
@@ -47,31 +48,38 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     catalog = load_catalog()
-    release = args.version or circuits_release(catalog)
-    target = current_target(catalog)
-    artifact = circuit_artifact_name(release, target)
-    expected_archive_hash = str(target["archiveHash"])
-    url = circuit_artifact_url(catalog, release, target)
-    install_dir = Path(
-        args.install_dir_option or args.install_dir or str(DEFAULT_CACHE_ROOT / "install")
-    ).expanduser()
+    bundles = [key for key in CIRCUIT_BUNDLES if not args.version or catalog[key]["release"] == args.version]
+    if not bundles:
+        parser.error(f"unrecognized circuits version {args.version!r}")
+    root = Path(args.install_dir_option or args.install_dir or circuit_cache_root()).expanduser().resolve()
     cache_dir = Path(
         args.cache_dir or os.environ.get("LOGOS_CIRCUITS_CACHE_DIR") or str(DEFAULT_CACHE_ROOT / "archives")
     ).expanduser()
 
-    setup_circuits(
-        release=release,
-        target=target,
-        artifact=artifact,
-        expected_archive_hash=expected_archive_hash,
-        url=url,
-        install_dir=install_dir,
-        cache_dir=cache_dir,
-    )
-    print(f"installed {release} at {install_dir.resolve()}")
-    print(f"LOGOS_BLOCKCHAIN_CIRCUITS={install_dir.resolve()}")
-    print(f"POSIX: export LOGOS_BLOCKCHAIN_CIRCUITS={install_dir.resolve()}")
-    print(f"PowerShell: $env:LOGOS_BLOCKCHAIN_CIRCUITS='{install_dir.resolve()}'")
+    # Match the upstream crate's cache layout. A shared LBC_ROOT_DIR would
+    # silently supply one SDK's pol/poq files to both versions.
+    for bundle in bundles:
+        release = catalog[bundle]["release"]
+        target = current_target(catalog, bundle)
+        artifact = circuit_artifact_name(release, target)
+        install_dir = root / "logos" / "blockchain" / artifact.removesuffix(".tar.gz")
+        setup_circuits(
+            release=release,
+            target=target,
+            artifact=artifact,
+            expected_archive_hash=target["archiveHash"],
+            url=circuit_artifact_url(catalog, release, target),
+            install_dir=install_dir,
+            cache_dir=cache_dir,
+        )
+        print(f"installed {release} at {install_dir}")
+    print("unset LBC_ROOT_DIR")
+    if root != circuit_cache_root():
+        if sys.platform == "darwin":
+            print(f"Cargo on macOS uses {circuit_cache_root()}. Omit --install-dir for local builds.")
+        else:
+            print(f'export XDG_CACHE_HOME="{root}"')
+    print(f'export LOGOS_BLOCKCHAIN_CIRCUITS="{root}"')
     return 0
 
 
@@ -206,7 +214,7 @@ def write_marker(install_dir: Path, marker: dict[str, Any]) -> None:
     path.write_text(json.dumps(marker, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def current_target(catalog: dict) -> dict[str, str]:
+def current_target(catalog: dict, bundle: str) -> dict[str, str]:
     system = platform.system().lower()
     machine = platform.machine().lower()
 
@@ -226,7 +234,7 @@ def current_target(catalog: dict) -> dict[str, str]:
     else:
         raise SystemExit(f"unsupported architecture: {platform.machine()}")
 
-    return circuit_target_by_platform(catalog, os_name, arch)
+    return circuit_target_by_platform(catalog, os_name, arch, bundle)
 
 
 def extract_archive(archive: Path, install_dir: Path) -> None:

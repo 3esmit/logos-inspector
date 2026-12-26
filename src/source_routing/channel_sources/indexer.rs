@@ -93,6 +93,16 @@ const CAPABILITIES: &[&str] = &[
     "execution_zone.transfers.read",
 ];
 
+const MODULE_CAPABILITIES: &[&str] = &[
+    "execution_zone.head.read",
+    "execution_zone.blocks.read",
+    "execution_zone.blocks.by_hash.read",
+    "execution_zone.transactions.read",
+    "execution_zone.accounts.current.read",
+    "execution_zone.accounts.activity.read",
+    "execution_zone.transfers.read",
+];
+
 pub(crate) const SOURCE_MODES: &[SourceModePolicy] = &[
     SourceModePolicy {
         key: "rpc",
@@ -131,7 +141,7 @@ pub(crate) const SOURCE_MODES: &[SourceModePolicy] = &[
             target: "module",
             module_id: Some(MODULE_ID),
             inputs: &[],
-            capabilities: CAPABILITIES,
+            capabilities: MODULE_CAPABILITIES,
             supports_cid_probe: false,
             supports_mutating_diagnostics: false,
             capability_scopes: &[],
@@ -289,24 +299,29 @@ impl<'a> IndexerAdapter<'a> {
         &self,
         account_id: &str,
         block_id: u64,
-    ) -> ExecutionZoneReadResult<AccountReport> {
+    ) -> ExecutionZoneReadResult<Option<AccountReport>> {
         match self {
             Self::Rpc { endpoint } => {
                 crate::lez::indexer_account_at_block(endpoint, account_id, block_id)
                     .await
                     .map_err(map_read_error)
             }
+            Self::Module { .. } => Err(capability_error()),
+        }
+    }
+
+    pub(crate) async fn current_account(
+        &self,
+        account_id: &str,
+    ) -> ExecutionZoneReadResult<AccountReport> {
+        match self {
             Self::Module {
                 transport,
                 transport_kind,
-            } => module_adapters::indexer_account_at_block(
-                transport,
-                *transport_kind,
-                account_id,
-                block_id,
-            )
-            .await
-            .map_err(map_read_error),
+            } => module_adapters::indexer_current_account(transport, *transport_kind, account_id)
+                .await
+                .map_err(map_read_error),
+            Self::Rpc { .. } => Err(capability_error()),
         }
     }
 
@@ -491,6 +506,45 @@ mod tests {
                 .map_err(|error| error.kind),
             Err(ExecutionZoneReadErrorKind::Capability)
         ));
+    }
+
+    #[tokio::test]
+    async fn module_only_dispatches_current_account_queries() -> Result<()> {
+        let target = ChannelSourceTarget::Module {
+            module_id: MODULE_ID.to_owned(),
+        };
+        let (transport, calls) = recording_transport(
+            ModuleTransportKind::Module,
+            ModuleTransportKind::Module,
+            json!({"balance":"0","nonce":"73","shards":[]}),
+        );
+        let Ok(adapter) = IndexerAdapter::connect(&target, &transport, ModuleTransportKind::Module)
+        else {
+            bail!("Indexer module adapter did not connect")
+        };
+        let id = lee::AccountId::new([1; 32]).to_string();
+        anyhow::ensure!(
+            matches!(
+                adapter
+                    .account_at_block(&id, 17)
+                    .await
+                    .map_err(|error| error.kind),
+                Err(ExecutionZoneReadErrorKind::Capability)
+            ),
+            "historical account query did not return a capability error"
+        );
+        let Ok(account) = adapter.current_account(&id).await else {
+            bail!("missing current account")
+        };
+        anyhow::ensure!(account.nonce == "73");
+        let calls = calls
+            .lock()
+            .map_err(|_| anyhow::anyhow!("calls lock poisoned"))?;
+        anyhow::ensure!(
+            matches!(calls.as_slice(), [call] if call.method() == "getAccount"),
+            "expected only one getAccount call, got {calls:?}"
+        );
+        Ok(())
     }
 
     #[tokio::test]

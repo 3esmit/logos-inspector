@@ -3,12 +3,12 @@ use std::{collections::BTreeMap, path::Path};
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
 
-use crate::normalize_program_id_hex;
+use crate::{decode::instruction_codec::borsh_message, normalize_program_id_hex, parse_account_id};
 
 use super::{
     LocalWalletInstructionRequest, ResolvedInstructionArg,
     accounts::resolve_accounts,
-    model::{AccountPrivacy, InstructionMode, PreparedInstruction},
+    model::{AccountPrivacy, InstructionMode, InstructionPayload, PreparedInstruction},
     plan::{parse_idl, select_instruction},
     values::{
         InstructionData, ParsedValue, named_value, parse_typed_value, program_id_from_hex,
@@ -55,13 +55,50 @@ pub(super) fn prepare_instruction(
         parsed_args.insert(name.to_owned(), parsed);
     }
 
-    let instruction_words = risc0_zkvm::serde::to_vec(&InstructionData {
-        variant_index: selection.variant_index,
-        fields: &fields,
-    })
-    .map_err(|error| anyhow::anyhow!("failed to serialize instruction data: {error}"))?;
-
-    let accounts = resolve_accounts(instruction, request, &program_id, &parsed_args)?;
+    let (accounts, payload) = if request.program_account_id.trim().is_empty() {
+        if !request.root_account.trim().is_empty() {
+            bail!("rootAccount requires programAccountId");
+        }
+        // Testnet v0.2 used the 32 little-endian image bytes as the PDA namespace.
+        let legacy_namespace = lee::AccountId::from_builtin_program(program_id);
+        let accounts = resolve_accounts(instruction, request, &legacy_namespace, &parsed_args)?;
+        let words = risc0_zkvm::serde::to_vec(&InstructionData {
+            variant_index: selection.variant_index,
+            fields: &fields,
+        })
+        .map_err(|error| anyhow::anyhow!("failed to serialize instruction data: {error}"))?;
+        (accounts, InstructionPayload::TestnetV02(words))
+    } else {
+        let program = parse_account_id(&request.program_account_id)
+            .context("invalid deployed program account")?;
+        if request.accounts.values().any(|value| value.contains('@')) {
+            bail!("direct IDL interaction only supports actors of one deployed program");
+        }
+        let accounts = resolve_accounts(instruction, request, &program, &parsed_args)?;
+        let root_name = request.root_account.trim();
+        let mut names = std::collections::BTreeSet::new();
+        for account in &accounts {
+            if !names.insert(&account.name) {
+                bail!("duplicate IDL account name `{}`", account.name);
+            }
+            if account.pda.is_some() && account.signer {
+                bail!("public PDA `{}` cannot sign an actor call", account.name);
+            }
+        }
+        let root = accounts
+            .iter()
+            .position(|account| root_name.is_empty() || account.name == root_name)
+            .context("rootAccount must select an account of the IDL instruction")?;
+        let message = borsh_message(selection.variant_index, &fields)?;
+        (
+            accounts,
+            InstructionPayload::Actor {
+                program,
+                root,
+                message,
+            },
+        )
+    };
     let mode = if accounts
         .iter()
         .any(|account| account.privacy == AccountPrivacy::Private)
@@ -69,6 +106,18 @@ pub(super) fn prepare_instruction(
         InstructionMode::Private
     } else {
         InstructionMode::Public
+    };
+    // Without a named payer the SDK can spend from a private account outside this call.
+    let fee_payer = if mode == InstructionMode::Private
+        && matches!(payload, InstructionPayload::Actor { .. })
+    {
+        let signer = accounts
+            .iter()
+            .find(|account| account.signer && account.pda.is_none())
+            .context("private actor submission requires a signer to pay its fee")?;
+        Some((signer.privacy, signer.account_id))
+    } else {
+        None
     };
     let program_binary = request.program_binary.trim().to_owned();
     if mode == InstructionMode::Private {
@@ -90,6 +139,7 @@ pub(super) fn prepare_instruction(
         mode,
         accounts,
         args: report_args,
-        instruction_words,
+        payload,
+        fee_payer,
     })
 }

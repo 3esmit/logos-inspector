@@ -46,7 +46,12 @@ impl ProgramDecodePlan {
         input: &TransactionDecodeInput,
         candidates: &[ProgramDecodeCandidate],
     ) -> Self {
-        let program = normalized_program_id(input.program_id_hex.as_deref());
+        let program = normalized_program_id(
+            input
+                .program_id_hex
+                .as_deref()
+                .or(input.program_account_id.as_deref()),
+        );
         Self::new(
             candidates,
             |candidate| candidate_matches_owner(candidate, program.as_deref()),
@@ -217,6 +222,8 @@ mod tests {
             account_ids: Vec::new(),
             nonces: Vec::new(),
             instruction_data: Vec::new(),
+            program_account_id: None,
+            message_bytes: None,
             bytecode_len: None,
             raw_signature_valid: None,
             message_prehash: None,

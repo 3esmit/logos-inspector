@@ -7,6 +7,7 @@ mod selection;
 mod session;
 mod spel;
 
+pub(crate) use reports::decode_actor_message;
 pub use reports::{
     AccountIdlDecodeReport, DecodedField, EventIdlDecodeReport, InstructionDecodeReport,
     decode_account_data_hex_with_idl, decode_event_data_hex_with_idl, decode_event_data_with_idl,

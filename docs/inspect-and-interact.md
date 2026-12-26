@@ -176,6 +176,13 @@ bytes, and decoded fields. The source's displayed finality is **Provisional**
 in this capture, so use the provenance and finality labels when deciding how to
 act on the decoded result.*
 
+For LEZ 0.4 automatic decoding, register the deployed program account as the
+lookup key. A transaction identifies that account, while a wallet preview also
+needs the executable image ID. An account can hold state for several actors.
+Inspector only selects a single owner automatically when the state identifies
+one unambiguous application actor. Public account lists in actor transactions
+do not establish the named account roles in an IDL.
+
 ## Interact with a registered sequencer program
 
 Use this workflow only after the Zone catalog and the selected sequencer source
@@ -184,8 +191,13 @@ are verified.
 1. Open a Zone's **Programs** view or its **Sequencer** dashboard and select
    the program interaction area.
 2. Select a **Registered IDL**, then an **Instruction**.
-3. Enter each requested account and typed argument. The form is derived from
-   the saved IDL.
+3. For LEZ 0.4, use an IDL registered with the expected executable image ID.
+   Enter the **Deployed program account** and the **Root account name in IDL**.
+   The receiver defaults to the first IDL account. Enter the accounts and
+   typed arguments. All actors in a direct call must use the same deployment.
+   Supply a local binary for private calls and list each dependency as
+   `Public/<account>=/path/to/program.bin`. Leave the deployment field empty
+   for the legacy word format.
 4. Select **Preview**. Inspector builds a **Frozen preview**.
 5. Read **Exact target** carefully: it records the Channel, selected source,
    and endpoint that will receive the transaction. Review the account roles,
@@ -284,6 +296,11 @@ Open **System** → **Settings** → **General** → **Backups**. Backups contai
 selected Inspector data, not a substitute for separately securing the wallet:
 **Settings**, **Favorites**, **IDL Registry**, and **Wallet Profile** can be
 included. Select only the categories you intend to restore.
+
+Storage module 3.2.0 advertises uploaded content. Encrypt sensitive backups
+before upload. The module lacks the per-operation download events that
+Inspector needs for backup retrieval. Select a compatible source for remote
+restores. Local backups can still be restored from the catalog.
 
 ### Create and upload a backup
 

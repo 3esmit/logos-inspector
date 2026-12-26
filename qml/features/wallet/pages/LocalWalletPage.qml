@@ -151,6 +151,7 @@ ColumnLayout {
     }
 
     Loader {
+        objectName: "localWalletTabLoader"
         active: true
         asynchronous: true
         sourceComponent: root.tabComponent(root.model.localWalletTab)
@@ -334,6 +335,15 @@ ColumnLayout {
                     spacing: root.theme.gapSmall
                     Layout.fillWidth: true
 
+                    Text {
+                        text: qsTr("Choose one recipient form. Use an account, an initial key, a keys file, or an NPK/VPK pair.")
+                        color: root.theme.textMuted
+                        textFormat: Text.PlainText
+                        font.pixelSize: root.theme.secondaryText
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+
                     GridLayout {
                         columns: root.width < 820 ? 1 : 3
                         columnSpacing: root.theme.gap
@@ -402,7 +412,18 @@ ColumnLayout {
 
                         FieldRow {
                             theme: root.theme
-                            label: qsTr("Identifier")
+                            objectName: "walletSendInitialKey"
+                            label: qsTr("Initial key for unused public account")
+                            sourceText: root.model.walletSendToInitialKey
+                            syncSourceText: true
+                            placeholderText: qsTr("Hex from wallet account show")
+                            Layout.fillWidth: true
+                            onTextEdited: text => root.model.walletSendToInitialKey = text
+                        }
+
+                        FieldRow {
+                            theme: root.theme
+                            label: qsTr("Identifier (legacy wallets)")
                             sourceText: root.model.walletSendToIdentifier
                             syncSourceText: true
                             placeholderText: qsTr("Optional")

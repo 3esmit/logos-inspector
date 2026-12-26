@@ -311,7 +311,7 @@ ColumnLayout {
         }
         return rows.map(function (transaction, index) {
             const hash = String(transaction && transaction.hash || "")
-            const program = String(transaction && transaction.program_id_hex || "")
+            const program = String(transaction && (transaction.program_account_id || transaction.program_id_hex) || "")
             return {
                 cells: [
                     { text: Presentation.numberText(index), width: 68 },

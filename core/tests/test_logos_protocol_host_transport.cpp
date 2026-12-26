@@ -76,16 +76,6 @@ extern "C" lp_client* lp_client_create(
     return nullptr;
 }
 
-extern "C" lp_client* lp_client_create_instance(
-    const char*,
-    const char*,
-    const char*,
-    const char*,
-    const char*)
-{
-    return nullptr;
-}
-
 extern "C" void lp_client_destroy(lp_client*)
 {
 }
@@ -1003,6 +993,19 @@ struct Fixture
     LogosProtocolHostTransport transport;
 };
 
+bool officialProtocolAdvertisesOnlyUnscopedTransport()
+{
+    LogosProtocolHostTransport transport;
+    const auto vtable = transport.vtableV2();
+    REQUIRE(vtable.v1.abi_version == LOGOS_INSPECTOR_HOST_TRANSPORT_ABI_VERSION);
+    REQUIRE(vtable.v1.struct_size == sizeof(LogosInspectorHostTransportV1));
+    REQUIRE(vtable.v1.dispatch != nullptr);
+    REQUIRE(vtable.dispatch_instance == nullptr);
+    REQUIRE(vtable.subscribe_instance == nullptr);
+    REQUIRE(vtable.unsubscribe_instance == nullptr);
+    return true;
+}
+
 bool activationCreatesExactCatalogOnOwnerThread()
 {
     Fixture fixture;
@@ -1095,6 +1098,28 @@ bool missingRequiredSubscriptionKeepsDispatchOpen()
     fixture.transport.close();
     REQUIRE(fixture.protocol.destroyedClients() == kExpectedModules.size());
     REQUIRE(fixture.protocol.lifecycleThreadViolations() == 0);
+    return true;
+}
+
+bool missingStorageV2EventsKeepCoreEventIngressHealthy()
+{
+    for (const std::string_view optionalEvent : {
+             "storageDownloadProgressV2", "storageDownloadDoneV2" }) {
+        const auto missing = std::find_if(
+            kExpectedEvents.begin(),
+            kExpectedEvents.end(),
+            [optionalEvent](const auto& event) { return event.second == optionalEvent; });
+        REQUIRE(missing != kExpectedEvents.end());
+
+        Fixture fixture;
+        fixture.protocol.failSubscriptionAt(static_cast<std::size_t>(missing - kExpectedEvents.begin()));
+        REQUIRE(fixture.activate());
+        REQUIRE(fixture.transport.ownsRuntimeModuleEvents());
+        REQUIRE(fixture.core.runtimeEventHealth.load(std::memory_order_acquire) == 1);
+        REQUIRE(!fixture.protocol.emitEvent("storage_module", std::string(optionalEvent), "[]"));
+        REQUIRE(fixture.protocol.emitEvent("storage_module", "storageDownloadDone", "[]"));
+        REQUIRE(waitUntil([&fixture] { return !fixture.ingress.calls().empty(); }, 50ms));
+    }
     return true;
 }
 
@@ -2129,10 +2154,12 @@ int main(int argc, char* argv[])
 {
     QCoreApplication application(argc, argv);
     static_cast<void>(application);
-    const std::array<std::pair<const char*, std::function<bool()>>, 24> tests = { {
+    const std::array<std::pair<const char*, std::function<bool()>>, 26> tests = { {
+        { "officialProtocolAdvertisesOnlyUnscopedTransport", officialProtocolAdvertisesOnlyUnscopedTransport },
         { "activationCreatesExactCatalogOnOwnerThread", activationCreatesExactCatalogOnOwnerThread },
         { "activationRollbackFailsClosed", activationRollbackFailsClosed },
         { "missingRequiredSubscriptionKeepsDispatchOpen", missingRequiredSubscriptionKeepsDispatchOpen },
+        { "missingStorageV2EventsKeepCoreEventIngressHealthy", missingStorageV2EventsKeepCoreEventIngressHealthy },
         { "missingStorageV1SubscriptionKeepsCoreEventIngressHealthy", missingStorageV1SubscriptionKeepsCoreEventIngressHealthy },
         { "missingBlockchainV1SubscriptionKeepsCoreEventIngressHealthy", missingBlockchainV1SubscriptionKeepsCoreEventIngressHealthy },
         { "missingDeliveryV1SubscriptionKeepsCoreEventIngressHealthy", missingDeliveryV1SubscriptionKeepsCoreEventIngressHealthy },

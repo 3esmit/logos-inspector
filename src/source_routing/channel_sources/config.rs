@@ -434,7 +434,13 @@ fn normalized_finalized_l1_evidence(
     let l1_block_id = normalize_hex_identity(&l1_block_id, "L1 block id")?;
     let transaction_hash = normalize_hex_identity(&transaction_hash, "L1 transaction hash")?;
     let l2_header_hash = normalize_hex_identity(&l2_header_hash, "L2 header hash")?;
-    let l2_signature = normalize_hex_width(&l2_signature, 128, "L2 signature")?;
+    // LEZ v0.4.1 headers have no signature. A historical signature, when
+    // present, is still checked byte for byte against the decoded anchor.
+    let l2_signature = if l2_signature.is_empty() {
+        String::new()
+    } else {
+        normalize_hex_width(&l2_signature, 128, "L2 signature")?
+    };
     Ok(FinalizedL1EvidenceBasis {
         network_scope,
         catalog_source_fingerprint,

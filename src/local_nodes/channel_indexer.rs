@@ -21,7 +21,8 @@ use crate::{
     modules::logos_core::{
         LogoscoreCliRuntime, LogoscoreCliTransport, LogoscoreEventWatch, ModuleCall,
         ModuleTransportEvent, ModuleTransportKind, ScopedModuleTransport, SharedModuleTransport,
-        dispatch_module_call, module_transport_event_from_watch_frame, normalize_module_call_value,
+        dispatch_module_call, module_signature_matches, module_transport_event_from_watch_frame,
+        normalize_module_call_value,
     },
     source_routing::channel_sources::{
         ChannelSourceConfig, ChannelSourceTarget, indexer, load_channel_source_configs,
@@ -2019,7 +2020,10 @@ fn metadata_has_method(metadata: &Value, method: &str, signature: &str) -> bool 
         .is_some_and(|methods| {
             methods.iter().any(|candidate| {
                 candidate.get("name").and_then(Value::as_str) == Some(method)
-                    && candidate.get("signature").and_then(Value::as_str) == Some(signature)
+                    && candidate
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|published| module_signature_matches(published, signature))
                     && candidate.get("isInvokable").and_then(Value::as_bool) != Some(false)
             })
         })
@@ -2032,7 +2036,10 @@ fn metadata_has_event(metadata: &Value, event: &str, signature: &str) -> bool {
         .is_some_and(|events| {
             events.iter().any(|candidate| {
                 candidate.get("name").and_then(Value::as_str) == Some(event)
-                    && candidate.get("signature").and_then(Value::as_str) == Some(signature)
+                    && candidate
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|published| module_signature_matches(published, signature))
             })
         })
 }
@@ -3622,7 +3629,7 @@ fn is_control_interruption(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
     use serde_json::json;
     use std::{
         collections::BTreeMap,
@@ -4426,6 +4433,13 @@ mod tests {
     fn indexer_v1_metadata_requires_the_complete_exact_contract() -> Result<()> {
         let metadata = indexer_v1_metadata();
         anyhow::ensure!(supports_indexer_lifecycle_v1(&metadata));
+
+        let mut lidl = metadata.clone();
+        lidl["methods"][1]["signature"] = json!("nodeAction(tstr)");
+        lidl["events"][0]["signature"] = json!("nodeChanged(tstr)");
+        anyhow::ensure!(supports_indexer_lifecycle_v1(&lidl));
+        lidl["methods"][1]["isInvokable"] = json!(false);
+        anyhow::ensure!(!supports_indexer_lifecycle_v1(&lidl));
 
         let mut missing_event = metadata.clone();
         missing_event

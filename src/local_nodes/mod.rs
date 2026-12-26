@@ -25,6 +25,7 @@ mod paths;
 mod presentation;
 mod process;
 mod runtime;
+mod storage_liveness;
 mod workflow;
 
 pub(crate) const INDEXER_PACKAGE_INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);

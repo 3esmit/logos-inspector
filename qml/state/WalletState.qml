@@ -16,6 +16,7 @@ QtObject {
     property string sendToKeys: ""
     property string sendToNpk: ""
     property string sendToVpk: ""
+    property string sendToInitialKey: ""
     property string sendToIdentifier: ""
     property string sendAmount: ""
     property string advancedCommand: ""

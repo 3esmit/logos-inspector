@@ -353,7 +353,7 @@ impl ZoneEvidenceCommandInterface {
         if payload.format != CatalogEvidencePayloadFormat::Bytes {
             return Err(evidence_unavailable_error()?);
         }
-        let l2_block = match borsh::from_slice::<common::block::Block>(&payload.bytes) {
+        let l2_block = match crate::lez::decode_sequencer_block_bytes(&payload.bytes) {
             Ok(block) => block,
             Err(_) => return Err(evidence_unavailable_error()?),
         };
@@ -371,9 +371,9 @@ impl ZoneEvidenceCommandInterface {
                 l1_block_id: plan.row.reference.block_id.clone(),
                 transaction_hash,
                 operation_index: plan.row.reference.operation_index,
-                l2_block_id: l2_block.header.block_id,
-                l2_header_hash: l2_block.header.hash.to_string(),
-                l2_signature: l2_block.header.signature.to_string(),
+                l2_block_id: l2_block.block_id,
+                l2_header_hash: l2_block.hash.to_string(),
+                l2_signature: l2_block.signature.unwrap_or_default(),
             },
         ));
 

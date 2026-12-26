@@ -55,6 +55,10 @@ pub struct TransactionDecodeInput {
     pub nonces: Vec<String>,
     #[serde(default)]
     pub instruction_data: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_bytes: Option<Vec<u8>>,
     #[serde(default)]
     pub bytecode_len: Option<usize>,
     #[serde(default)]
@@ -172,7 +176,21 @@ pub fn decode_transaction_input_with_idl(
     idl_json: &str,
 ) -> anyhow::Result<TransactionDecodeReport> {
     let inspection = inspect_transaction_decode_input(input);
-    let decoded_instruction = if input.kind == "Public" && !input.instruction_data.is_empty() {
+    let decoded_instruction = if input.kind != "Public" {
+        None
+    } else if let Some(message) = &input.message_bytes {
+        anyhow::ensure!(
+            input.instruction_data.is_empty(),
+            "transaction mixes actor bytes and legacy instruction words"
+        );
+        input
+            .program_account_id
+            .as_deref()
+            .map(|program| {
+                super::reports::decode_actor_message(idl_json, program, message, &input.account_ids)
+            })
+            .transpose()?
+    } else if !input.instruction_data.is_empty() {
         input
             .program_id_hex
             .as_deref()
@@ -226,6 +244,30 @@ pub fn inspect_transaction_decode_input(
                 hex: Some(program_id.to_owned()),
                 base58: None,
             }],
+        });
+    }
+    if let Some(message) = &input.message_bytes {
+        let hex = hex::encode(message);
+        sections.push(TransactionDecodeInspectionSection {
+            title: "Actor message".to_owned(),
+            rows: vec![
+                TransactionDecodeInspectionRow {
+                    label: "program_account_id".to_owned(),
+                    value: input.program_account_id.clone().unwrap_or_default(),
+                    base58: input.program_account_id.clone(),
+                    index: None,
+                    decimal: None,
+                    hex: None,
+                },
+                TransactionDecodeInspectionRow {
+                    label: "message_hex".to_owned(),
+                    value: hex.clone(),
+                    hex: Some(hex),
+                    index: None,
+                    decimal: None,
+                    base58: None,
+                },
+            ],
         });
     }
     if !input.account_ids.is_empty() {
@@ -489,6 +531,8 @@ mod tests {
             account_ids: vec!["acct-a".to_owned()],
             nonces: Vec::new(),
             instruction_data: vec![0, 9],
+            program_account_id: None,
+            message_bytes: None,
             bytecode_len: None,
             raw_signature_valid: None,
             message_prehash: None,
@@ -557,6 +601,8 @@ mod tests {
                     account_ids: Vec::new(),
                     nonces: Vec::new(),
                     instruction_data: Vec::new(),
+                    program_account_id: None,
+                    message_bytes: None,
                     bytecode_len: None,
                     raw_signature_valid: None,
                     message_prehash: None,

@@ -33,7 +33,7 @@ jobs:
   generated:
     name: Generated sources and circuits
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,6 +42,11 @@ jobs:
 
       - name: Activate Rust toolchain
         run: rustup show
+
+      - name: Install libclang for RocksDB bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libclang-dev
 
       - name: Cache circuit artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -69,7 +74,7 @@ jobs:
   rust:
     name: Rust workspace
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       QT_QPA_PLATFORM: offscreen
       QT_VERSION_MAJOR: "6"
@@ -110,6 +115,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             build-essential \
+            libclang-dev \
             qmake6 \
             qt6-base-dev \
             qt6-declarative-dev \
@@ -157,7 +163,7 @@ jobs:
   headless_cli:
     name: Headless CLI
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -166,6 +172,21 @@ jobs:
 
       - name: Activate Rust toolchain
         run: rustup show
+
+      - name: Cache circuit artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/logos-blockchain-circuits
+            ${{ runner.temp }}/logos-blockchain-circuits
+          key: circuits-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build-artifacts.json') }}
+          restore-keys: |
+            circuits-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install libclang for RocksDB bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libclang-dev
 
       - name: Cache Cargo registry and git
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

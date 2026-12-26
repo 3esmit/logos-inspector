@@ -380,9 +380,9 @@ ColumnLayout {
             label: qsTr("Kind"),
             value: Presentation.text(value.kind)
         }, {
-            label: qsTr("Program"),
-            value: Presentation.text(value.program_id_hex),
-            copyable: String(value.program_id_hex || "").length > 0,
+            label: value.program_account_id ? qsTr("Program account") : qsTr("Program"),
+            value: Presentation.text(value.program_account_id || value.program_id_hex),
+            copyable: String(value.program_account_id || value.program_id_hex || "").length > 0,
             monospace: true
         }]
     }
@@ -396,8 +396,9 @@ ColumnLayout {
             label: qsTr("Nonces"),
             value: Presentation.numberText(Array.isArray(value.nonces) ? value.nonces.length : 0)
         }, {
-            label: qsTr("Instruction words"),
-            value: Presentation.numberText(Array.isArray(value.instruction_data) ? value.instruction_data.length : 0)
+            label: Array.isArray(value.message_bytes) ? qsTr("Message bytes") : qsTr("Instruction words"),
+            value: Presentation.numberText(Array.isArray(value.message_bytes) ? value.message_bytes.length
+                : Array.isArray(value.instruction_data) ? value.instruction_data.length : 0)
         }, {
             label: qsTr("Bytecode"),
             value: value.bytecode_len === undefined || value.bytecode_len === null

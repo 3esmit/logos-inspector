@@ -1487,7 +1487,7 @@ fn exclusive_operation_message(group: OperationExclusiveGroup) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use serde_json::json;
 
     use super::*;

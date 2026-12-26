@@ -45,8 +45,16 @@ pub(super) enum CliCommand {
     DecodeInstruction {
         #[arg(long)]
         program_id: String,
-        #[arg(long)]
-        words: String,
+        /// Legacy RISC Zero instruction words as JSON or comma-separated integers.
+        #[arg(
+            long,
+            required_unless_present = "message_hex",
+            conflicts_with = "message_hex"
+        )]
+        words: Option<String>,
+        /// Borsh actor message as hex, including its one-byte variant index.
+        #[arg(long, required_unless_present = "words")]
+        message_hex: Option<String>,
         #[arg(long)]
         idl: String,
         #[arg(long)]

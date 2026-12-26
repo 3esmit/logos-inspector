@@ -15,6 +15,7 @@ use crate::{
         storage_download_contract::{
             STORAGE_DOWNLOAD_V2_METHOD, is_storage_download_v2_method_signature,
         },
+        storage_upload_contract::validate_storage_upload_interface,
     },
 };
 
@@ -368,35 +369,8 @@ fn storage_backup_upload_contract_supported(
     let Some(module_info) = storage_module_info_value(report) else {
         return false;
     };
-    let methods = module_info
-        .get("methods")
-        .and_then(serde_json::Value::as_array);
-    let events = module_info
-        .get("events")
-        .and_then(serde_json::Value::as_array);
-    let method_matches = |name: &str, signature: &str| {
-        methods.is_some_and(|methods| {
-            methods.iter().any(|method| {
-                method.get("name").and_then(serde_json::Value::as_str) == Some(name)
-                    && method.get("signature").and_then(serde_json::Value::as_str)
-                        == Some(signature)
-                    && method
-                        .get("isInvokable")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-            })
-        })
-    };
-    let metadata_supported = method_matches("uploadUrl", "uploadUrl(QString,int)")
-        && method_matches("uploadCancel", "uploadCancel(QString)")
-        && events.is_some_and(|events| {
-            events.iter().any(|event| {
-                event.get("name").and_then(serde_json::Value::as_str) == Some("storageUploadDone")
-                    && event.get("signature").and_then(serde_json::Value::as_str)
-                        == Some("storageUploadDone(QString)")
-            })
-        });
-    metadata_supported && storage_backup_upload_readiness_supported(report, transport)
+    validate_storage_upload_interface(&module_info["methods"], &module_info["events"]).is_ok()
+        && storage_backup_upload_readiness_supported(report, transport)
 }
 
 fn storage_backup_upload_readiness_supported(
@@ -516,10 +490,9 @@ fn delivery_state(
 }
 
 const DELIVERY_STORE_QUERY_METHOD: &str = "storeQuery";
-// The current LogosCore metadata generator renders the module's `int64_t`
-// timeout as `int`. Older generator revisions exposed the Qt spelling instead.
-// Both declarations accept the bounded millisecond value dispatched below.
+// Universal modules publish LIDL types. Older hosts use Qt spellings.
 const DELIVERY_STORE_QUERY_SIGNATURES: &[&str] = &[
+    "storeQuery(tstr,tstr,int)",
     "storeQuery(QString,QString,int)",
     "storeQuery(QString,QString,qlonglong)",
 ];

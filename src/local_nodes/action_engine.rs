@@ -744,7 +744,7 @@ fn state_path_for_config(config: &Path) -> PathBuf {
 mod tests {
     use std::{collections::BTreeMap, fs};
 
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
 
     use super::*;
     use crate::local_nodes::model::LocalNodeDeployment;

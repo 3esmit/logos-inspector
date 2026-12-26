@@ -15,7 +15,18 @@ pub(super) struct PreparedInstruction {
     pub(super) mode: InstructionMode,
     pub(super) accounts: Vec<PreparedAccount>,
     pub(super) args: Vec<ResolvedInstructionArg>,
-    pub(super) instruction_words: Vec<u32>,
+    pub(super) payload: InstructionPayload,
+    pub(super) fee_payer: Option<(AccountPrivacy, AccountId)>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum InstructionPayload {
+    Actor {
+        program: AccountId,
+        root: usize,
+        message: Vec<u8>,
+    },
+    TestnetV02(Vec<u32>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +51,7 @@ pub(super) struct PreparedAccount {
     pub(super) privacy: AccountPrivacy,
     pub(super) signer: bool,
     pub(super) rest: bool,
-    pub(super) pda: bool,
+    pub(super) pda: Option<lee_core::program::PdaSeed>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

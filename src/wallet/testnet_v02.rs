@@ -39,8 +39,12 @@ pub(super) async fn submit_private_idl(
     let profile = invoke_helper_async(profile_request).await?;
     match profile {
         HelperResponse::Success {
-            result: HelperSuccess::Profile { .. },
-        } => {}
+            result: HelperSuccess::Profile { protocol },
+        } => {
+            if protocol != "testnet_v0_2" {
+                bail!("private Testnet helper returned an incompatible protocol");
+            }
+        }
         HelperResponse::Success {
             result: HelperSuccess::Submitted { .. },
         } => bail!("private Testnet helper returned an unexpected submission response"),
@@ -87,7 +91,9 @@ fn invoke_helper(request: HelperRequest) -> Result<HelperResponse> {
 
     let helper = resolve_helper_command()?;
     let mut command = Command::new(&helper.program);
-    command.args(&helper.args);
+    command
+        .env_remove(::wallet::PASSWORD_ENV_VAR)
+        .args(&helper.args);
     command
         .arg(HELPER_MODE)
         .arg("--request")

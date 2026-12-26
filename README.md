@@ -10,8 +10,7 @@ Blockchain and Logos Execution Zone state. It is currently versioned as
 
 - Node, block, transaction, account, program, and channel inspection.
 - Navigation between linked chain entities in a native desktop UI.
-- User-supplied IDL decoding for program-owned account data and instruction
-  words; Inspector does not assume knowledge of a particular program.
+- IDL decoding for actor state, Borsh messages, and legacy instruction words.
 - Endpoint, source, module, capability, local-node, wallet, storage, and
   delivery diagnostics.
 - A JSON-producing CLI for automation and focused investigations.
@@ -82,7 +81,7 @@ nix run .#cli -- --version
 nix run .#cli -- cli source-policy
 ```
 
-To build the CLI from source, Rust `1.94` is required:
+To build the CLI from source, first [prepare Rust and the circuit artifacts](#build-from-source).
 
 ```bash
 cargo run --no-default-features --features cli,local-wallet-runtime -- --version
@@ -116,6 +115,14 @@ sources intentionally reject them rather than silently falling back to RPC.
 Commands print JSON. Run `logos-inspector cli --help` to see the supported
 inspection, decoding, wallet, backup, and source-diagnostic commands.
 
+To decode a LEZ actor message offline, pass the deployed account and the full
+message in hex, including the variant byte. Use `--words` for a legacy instruction.
+
+```bash
+logos-inspector cli decode-instruction --program-id "$PROGRAM_ACCOUNT" \
+  --message-hex 0001 --idl '{"instructions":[{"name":"toggle","args":[{"name":"on","type":"bool"}]}]}'
+```
+
 ## Documentation
 
 - [Operate Inspector on Testnet](docs/testnet-operations.md): source health,
@@ -134,21 +141,25 @@ Use Nix to build the packaged standalone application:
 nix build .#standalone
 ```
 
-For Cargo-based development, install Rust `1.94`, Python 3, and the platform
-tools needed by the checks: a C/C++ toolchain, CMake, Qt 6 (including
-`qmllint` and `qmltestrunner`), and Node.js/npm.
+Cargo builds use Rust `1.100.0` from `rust-toolchain.toml`, Python 3,
+a C/C++ toolchain, CMake, and libclang for the RocksDB bindings. The desktop
+build and full checks also require Qt 6 development tools, `qmllint`,
+`qmltestrunner`, and Node.js/npm.
 
-The CI workflow prepares the compatible Logos Blockchain circuit artifacts
-before Rust checks. The same setup can be used locally:
+Prepare the pinned circuit bundles before building the CLI or desktop app.
 
 ```bash
-python3 scripts/setup-circuits.py --install-dir /tmp/logos-blockchain-circuits
-export LOGOS_BLOCKCHAIN_CIRCUITS=/tmp/logos-blockchain-circuits
-RISC0_SKIP_BUILD=1 cargo check --workspace
+unset LBC_ROOT_DIR
+python3 scripts/setup-circuits.py
+export RISC0_SKIP_BUILD=1
+cargo check --locked --workspace
 ```
 
-`setup-circuits.py` replaces the selected installation directory. Choose a
-disposable path or one whose contents may be overwritten.
+Each SDK looks up its own verified bundle in the platform cache. On Linux
+set `XDG_CACHE_HOME` before both setup and Cargo to choose a different cache.
+On macOS use the default `~/Library/Caches`. A single `LBC_ROOT_DIR` would
+override all SDK versions. See [Logos dependencies](docs/logos-dependencies.md)
+for the exact versions and the separate Testnet helper.
 
 To run the standalone GUI directly from a source checkout after installing Qt
 6 and preparing the circuit artifacts:

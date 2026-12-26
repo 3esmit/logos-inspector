@@ -143,7 +143,7 @@ pub(crate) trait SequencerL2SourceAdapter: Send + Sync {
         &'a self,
         source: SequencerL2Source,
         account_id: String,
-    ) -> L2SourceFuture<'a, L2AccountValue>;
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>>;
 
     fn programs<'a>(&'a self, source: SequencerL2Source)
     -> L2SourceFuture<'a, Vec<ProgramIdEntry>>;
@@ -190,12 +190,18 @@ pub(crate) trait IndexerL2SourceAdapter: Send + Sync {
         transaction_id: String,
     ) -> L2SourceFuture<'a, Option<TransactionSummary>>;
 
+    fn current_account<'a>(
+        &'a self,
+        source: IndexerL2Source,
+        account_id: String,
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>>;
+
     fn account_at_block<'a>(
         &'a self,
         source: IndexerL2Source,
         account_id: String,
         block_id: u64,
-    ) -> L2SourceFuture<'a, L2AccountValue>;
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>>;
 
     fn account_activity<'a>(
         &'a self,
@@ -280,12 +286,12 @@ impl SequencerL2SourceAdapter for DirectSequencerL2SourceAdapter {
         &'a self,
         source: SequencerL2Source,
         account_id: String,
-    ) -> L2SourceFuture<'a, L2AccountValue> {
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>> {
         Box::pin(async move {
             sequencer_adapter(&source)?
                 .current_account(&account_id)
                 .await
-                .map(normalize_account)
+                .map(|account| account.map(normalize_account))
                 .map_err(map_execution_zone_error)
         })
     }
@@ -479,18 +485,33 @@ impl IndexerL2SourceAdapter for DirectIndexerL2SourceAdapter {
         })
     }
 
+    fn current_account<'a>(
+        &'a self,
+        source: IndexerL2Source,
+        account_id: String,
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>> {
+        Box::pin(async move {
+            let module_transport = self.module_transport_for(&source)?;
+            indexer_adapter(&source, &module_transport, self.module_transport_kind)?
+                .current_account(&account_id)
+                .await
+                .map(|account| Some(normalize_account(account)))
+                .map_err(map_execution_zone_error)
+        })
+    }
+
     fn account_at_block<'a>(
         &'a self,
         source: IndexerL2Source,
         account_id: String,
         block_id: u64,
-    ) -> L2SourceFuture<'a, L2AccountValue> {
+    ) -> L2SourceFuture<'a, Option<L2AccountValue>> {
         Box::pin(async move {
             let module_transport = self.module_transport_for(&source)?;
             indexer_adapter(&source, &module_transport, self.module_transport_kind)?
                 .account_at_block(&account_id, block_id)
                 .await
-                .map(normalize_account)
+                .map(|account| account.map(normalize_account))
                 .map_err(map_execution_zone_error)
         })
     }

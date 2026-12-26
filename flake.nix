@@ -2,33 +2,31 @@
   description = "Logos Inspector QML UI plugin and standalone app";
 
   inputs = {
-    logos-module-builder.url = "github:3esmit/logos-module-builder?rev=39b159144aa37f4000cfbbb1c348a8479ee0864e";
+    logos-module-builder.url = "github:logos-co/logos-module-builder?rev=c1572d8fab858151e2547c752a856dc96215c290"; # 0.4.0
     logos-module-builder.inputs.logos-protocol.follows = "logos-protocol";
-    # The scoped C client API is part of the protocol source. Keep the module
-    # builder and every Inspector target on the same published ABI, rather
-    # than maintaining a second local protocol facade.
-    logos-protocol.url = "github:3esmit/logos-protocol/3f307064aea1a7a6747f0374b8216c0549d1aceb";
+    # Keep the builder and the native host on the same published C ABI.
+    logos-protocol.url = "github:logos-co/logos-protocol?rev=9d59f5de526624b120d42f4c422a3d83c0b9d64f"; # builder 0.4.0 ABI
     logos-protocol.inputs.logos-nix.follows = "logos-module-builder/logos-nix";
     logos-protocol.inputs.nixpkgs.follows = "logos-module-builder/nixpkgs";
     blockchain_module = {
-      # Testnet profile plus connected-peer IBD recovery.
-      url = "github:3esmit/logos-blockchain-module?rev=405e4d859fcc3cf71b962df06146dfee8358e3d0";
+      url = "github:logos-blockchain/logos-blockchain-module?rev=58dbef1bf4d959d91d2ae4ded5f36bbf11360f50"; # 0.5.0-rc.1
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
     storage_module = {
-      url = "github:3esmit/logos-storage-module?rev=eff57f02fb7c858f1a0a163cd8a4fa9c2f03c476";
+      url = "github:logos-co/logos-storage-module?rev=ecea43aed02afd33c30b13779d22c5e3d18b3936"; # v3.2.0
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
     delivery_module = {
-      url = "github:3esmit/logos-delivery-module?rev=9287a3412976e4af171df66d0feeb4555179a60d";
+      url = "github:logos-co/logos-delivery-module?rev=c35b100c7837d4ba4b4b324097fd28bbe70ac2ca"; # v0.4.2
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
     lez_core = {
-      url = "github:3esmit/logos-execution-zone-module?rev=3523af62f5146e9a4295c93550289a279ec18f62";
+      url = "github:logos-blockchain/logos-execution-zone-module?rev=8f165ae2b9831b1737f938b5e74d373653bc10b9"; # 0.8.2 (metadata, no tag)
       inputs.logos-module-builder.follows = "logos-module-builder";
+      inputs.blockchain_module.follows = "blockchain_module";
     };
     lez_indexer_module = {
-      url = "github:3esmit/lez-indexer-module?rev=d3feb6bd19528c1b2b5922dc94a6ba2a1e2b488a";
+      url = "github:logos-blockchain/lez-indexer-module?rev=55cf6c7f50fbb17c873f3e8822a0039a8b8f749c"; # 1.2.2 (metadata, no tag)
       inputs.logos-module-builder.follows = "logos-module-builder";
     };
     nix-bundle-dir = {
@@ -84,9 +82,6 @@
 
       coreSystems = standaloneSystems;
 
-      circuitsRelease = buildArtifacts.circuits.release;
-      circuitsTargets = buildArtifacts.circuits.targets;
-
       rapidsnarkVersion = buildArtifacts.rapidsnark.version;
       rapidsnarkTargets = buildArtifacts.rapidsnark.targets;
       lezRepo = buildArtifacts.lez.repo;
@@ -140,34 +135,50 @@
 
       mkRisc0RecursionArtifact = pkgs:
         pkgs.fetchurl {
-          url = "https://risc0-artifacts.s3.us-west-2.amazonaws.com/zkr/${risc0RecursionArtifactHash}.zip";
+          # The v0.2 helper needs the original RISC Zero recursion programs.
+          name = "${risc0RecursionArtifactHash}.zip";
+          url = "https://media.githubusercontent.com/media/risc0/risc0/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/src/recursion_zkr.zip";
           sha256 = risc0RecursionArtifactHash;
         };
 
-      mkCircuitsArtifact = pkgs:
+      mkCircuitsArtifact = pkgs: bundle:
         let
-          target = circuitsTargets.${pkgs.stdenv.hostPlatform.system};
+          target = bundle.targets.${pkgs.stdenv.hostPlatform.system};
+          release = builtins.replaceStrings [ "+" ] [ "%2B" ] bundle.release;
         in
         pkgs.fetchzip {
-          url = "https://github.com/logos-blockchain/logos-blockchain-circuits/releases/download/${circuitsRelease}/logos-blockchain-circuits-${circuitsRelease}-${target.os}-${target.arch}.tar.gz";
+          url = "https://github.com/${buildArtifacts.circuits.repo}/releases/download/${release}/logos-blockchain-circuits-${release}-${target.os}-${target.arch}.tar.gz";
           hash = target.sourceHash;
         };
 
-      mkCircuitBuildContext = pkgs: { includeLogosBlockchainCircuits ? false }:
+      mkCircuitBuildContext = pkgs:
         let
-          circuitsArtifact = mkCircuitsArtifact pkgs;
-          rapidsnark = mkRapidsnark pkgs;
-          lezSource = mkLezSource pkgs;
+          linkBundle = bundle:
+            let
+              target = bundle.targets.${pkgs.stdenv.hostPlatform.system};
+              name = "logos-blockchain-circuits-${bundle.release}-${target.os}-${target.arch}";
+            in
+            ''
+              ln -s ${mkCircuitsArtifact pkgs bundle} "$circuitCache/${name}"
+            '';
         in
         {
-          inherit circuitsArtifact rapidsnark lezSource;
           env = {
-            LBC_ROOT_DIR = "${circuitsArtifact}";
-            RAPIDSNARK_LIB_DIR = "${rapidsnark}";
+            RAPIDSNARK_LIB_DIR = "${mkRapidsnark pkgs}";
             RISC0_SKIP_BUILD = "1";
-          } // lib.optionalAttrs includeLogosBlockchainCircuits {
-            LOGOS_BLOCKCHAIN_CIRCUITS = "${circuitsArtifact}";
           };
+          # Both SDKs use the same LBC_ROOT_DIR override, but require distinct
+          # pol/poq artifacts. Populate the versioned prebuilt cache instead.
+          preBuild = ''
+            unset LBC_ROOT_DIR
+            export HOME="$NIX_BUILD_TOP/home"
+            export XDG_CACHE_HOME="$HOME/.cache"
+            circuitCache="${if pkgs.stdenv.isDarwin then "$HOME/Library/Caches" else "$XDG_CACHE_HOME"}/logos/blockchain"
+            mkdir -p "$circuitCache"
+            ${linkBundle buildArtifacts.circuits}
+            ${linkBundle buildArtifacts.lezCircuits}
+            ${linkLezArtifacts (mkLezSource pkgs)}
+          '';
         };
 
       linkLezArtifacts = lezSource: ''
@@ -236,6 +247,17 @@ EOF
         export QMAKE="$qtBuildRoot/bin/qmake6"
       '';
 
+      # Use the same official overlay as the pinned Blockchain module. The
+      # default Rust compiler in our nixpkgs predates its SDK.
+      inspectorRustPlatform = pkgs:
+        let
+          rustOverlay = inputs.blockchain_module.inputs.logos-blockchain.inputs.rust-overlay;
+          rustPkgs = pkgs.extend rustOverlay.overlays.default;
+          channel = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain.channel;
+          toolchain = rustPkgs.rust-bin.stable.${channel}.minimal;
+        in
+        pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
+
       forSystems = systems: f:
         lib.genAttrs systems
           (system: f (import nixpkgs { inherit system; }));
@@ -254,7 +276,7 @@ EOF
 
       mkTestnetV02HelperBinary = pkgs:
         let
-          circuitBuild = mkCircuitBuildContext pkgs { };
+          circuitBuild = mkCircuitBuildContext pkgs;
           testnetV02LezSource = mkTestnetV02LezSource pkgs;
           risc0RecursionArtifact = mkRisc0RecursionArtifact pkgs;
           # RISC Zero invokes `xcrun --sdk macosx metal` and `metallib` on
@@ -305,7 +327,7 @@ EOF
             else
               null;
         in
-        pkgs.rustPlatform.buildRustPackage {
+        (inspectorRustPlatform pkgs).buildRustPackage {
           pname = testnetV02HelperBinaryName;
           version = packageVersion;
           src = standaloneRustSource;
@@ -319,6 +341,7 @@ EOF
             allowBuiltinFetchGit = true;
           };
           env = circuitBuild.env // {
+            LBC_ROOT_DIR = "${mkCircuitsArtifact pkgs buildArtifacts.testnetV02Circuits}";
             RECURSION_SRC_PATH = "${risc0RecursionArtifact}";
           };
           nativeBuildInputs = [ pkgs.python3 ];
@@ -343,12 +366,10 @@ EOF
 
       mkCoreFfiPackage = pkgs:
         let
-          circuitBuild = mkCircuitBuildContext pkgs {
-            includeLogosBlockchainCircuits = true;
-          };
+          circuitBuild = mkCircuitBuildContext pkgs;
           testnetV02Helper = mkTestnetV02HelperBinary pkgs;
         in
-        pkgs.rustPlatform.buildRustPackage {
+        (inspectorRustPlatform pkgs).buildRustPackage {
           pname = "logos-inspector-core-ffi";
           version = packageVersion;
           src = standaloneRustSource;
@@ -363,8 +384,8 @@ EOF
           env = circuitBuild.env // {
             LOGOS_INSPECTOR_TESTNET_V02_HELPER = "${testnetV02Helper}/bin/${testnetV02HelperBinaryName}";
           };
-          nativeBuildInputs = [ pkgs.python3 ];
-          preBuild = linkLezArtifacts circuitBuild.lezSource;
+          nativeBuildInputs = [ pkgs.python3 pkgs.rustPlatform.bindgenHook ];
+          inherit (circuitBuild) preBuild;
           postInstall = ''
             mkdir -p "$out/include"
             cp ${./crates/core-ffi/include/logos_inspector_core.h} "$out/include/logos_inspector_core.h"
@@ -398,9 +419,9 @@ EOF
 
       mkCliBinary = pkgs:
         let
-          circuitBuild = mkCircuitBuildContext pkgs { };
+          circuitBuild = mkCircuitBuildContext pkgs;
         in
-        pkgs.rustPlatform.buildRustPackage {
+        (inspectorRustPlatform pkgs).buildRustPackage {
           pname = "logos-inspector-cli-bin";
           version = packageVersion;
           src = standaloneRustSource;
@@ -417,12 +438,12 @@ EOF
             "--bin"
             "logos-inspector"
           ];
-          nativeBuildInputs = [ pkgs.python3 ];
+          nativeBuildInputs = [ pkgs.python3 pkgs.rustPlatform.bindgenHook ];
           buildInputs = [ pkgs.python3 ];
           env = circuitBuild.env // {
             PYO3_PYTHON = "${pkgs.python3}/bin/python3";
           };
-          preBuild = linkLezArtifacts circuitBuild.lezSource;
+          inherit (circuitBuild) preBuild;
           doCheck = false;
           meta.mainProgram = "logos-inspector";
         };
@@ -462,7 +483,7 @@ EOF
 
       mkStandaloneBinary = pkgs: { buildType, staticRapidsnarkFeature }:
         let
-          circuitBuild = mkCircuitBuildContext pkgs { };
+          circuitBuild = mkCircuitBuildContext pkgs;
           testnetV02Helper = mkTestnetV02HelperBinary pkgs;
           qtInputs = with pkgs.qt6; [
             qtbase
@@ -472,7 +493,7 @@ EOF
             qtwayland
           ];
         in
-        pkgs.rustPlatform.buildRustPackage {
+        (inspectorRustPlatform pkgs).buildRustPackage {
           pname = "logos-inspector-standalone-gui-bin";
           version = packageVersion;
           src = standaloneRustSource;
@@ -490,6 +511,7 @@ EOF
           cargoTestFlags = [ "--package" "logos-inspector-standalone-gui" ];
           nativeBuildInputs = [
             pkgs.python3
+            pkgs.rustPlatform.bindgenHook
             pkgs.cmake
             pkgs.pkg-config
             pkgs.qt6.qmake
@@ -501,7 +523,7 @@ EOF
           };
           doCheck = false;
           preBuild = ''
-            ${linkLezArtifacts circuitBuild.lezSource}
+            ${circuitBuild.preBuild}
             ${qtUnifiedQmakeSetup pkgs}
           '';
           preFixup = ''

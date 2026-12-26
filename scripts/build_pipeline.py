@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from build_artifacts import circuits_release
+from build_artifacts import circuit_cache_root
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,10 +35,9 @@ class BuildStep:
 
 
 def default_circuits_dir() -> Path:
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
-    if os.environ.get("RUNNER_TEMP"):
+    if sys.platform != "darwin" and os.environ.get("RUNNER_TEMP"):
         return Path(os.environ["RUNNER_TEMP"]) / "logos-blockchain-circuits"
-    return cache_home / "logos-blockchain-circuits" / "install"
+    return circuit_cache_root()
 
 
 def default_native_test_dir() -> Path:
@@ -51,6 +50,7 @@ def circuit_env(circuits_dir: Path) -> dict[str, str]:
     return {
         "RISC0_SKIP_BUILD": "1",
         "LOGOS_BLOCKCHAIN_CIRCUITS": str(circuits_dir),
+        "XDG_CACHE_HOME": str(circuits_dir),
     }
 
 
@@ -61,7 +61,6 @@ def rust_skip_env() -> dict[str, str]:
 def profile_steps(profile: str, root: Path = ROOT) -> list[BuildStep]:
     circuits_dir = default_circuits_dir()
     native_test_dir = default_native_test_dir()
-    circuits_version = circuits_release()
     rust = rust_skip_env()
 
     tracked_build_inputs = BuildStep(
@@ -83,7 +82,7 @@ def profile_steps(profile: str, root: Path = ROOT) -> list[BuildStep]:
         (
             sys.executable,
             "scripts/setup-circuits.py",
-            circuits_version,
+            "--install-dir",
             str(circuits_dir),
         ),
     )
@@ -160,6 +159,7 @@ def profile_steps(profile: str, root: Path = ROOT) -> list[BuildStep]:
     headless_cli = BuildStep(
         "headless CLI",
         (sys.executable, "scripts/check-cli-headless.py"),
+        needs_circuits=True,
     )
     qml_static = BuildStep("QML static", ("scripts/qml-static-check.sh",))
     qml_visual = BuildStep("QML visual", ("scripts/zones-visual-smoke.sh",))
@@ -180,13 +180,14 @@ def profile_steps(profile: str, root: Path = ROOT) -> list[BuildStep]:
             source_policy_artifact,
         ],
         "ci-rust": [
+            circuit_setup,
             clippy,
             tests,
             basecamp_isolation,
         ],
         "ci-native": native_steps,
         "ci-web": [web],
-        "ci-cli": [headless_cli],
+        "ci-cli": [circuit_setup, headless_cli],
         "ci-qml-static": [qml_static],
         "ci-qml-visual": [qml_visual],
         "identity": [
@@ -207,6 +208,7 @@ def profile_steps(profile: str, root: Path = ROOT) -> list[BuildStep]:
         "rust": [
             BuildStep("rustfmt", ("cargo", "fmt", "--all", "--", "--check")),
             tracked_build_inputs,
+            circuit_setup,
             clippy,
             tests,
             basecamp_isolation,
@@ -283,6 +285,8 @@ def run_profile(profile: str, *, dry_run: bool = False, root: Path = ROOT) -> in
         if not dry_run:
             env = os.environ.copy()
             env.update(step.env)
+            if step.needs_circuits:
+                env.pop("LBC_ROOT_DIR", None)
             completed = subprocess.run(step.command, cwd=root, env=env, check=False)
             if completed.returncode != 0:
                 passed = False

@@ -26,12 +26,6 @@ pub(super) struct ResolvedLocalWalletProfile {
     pub(super) wallet_home_source: String,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct WalletHomeRequirements {
-    require_config: bool,
-    require_storage: bool,
-}
-
 #[derive(Debug, Clone)]
 struct ResolvedWalletHome {
     path: String,
@@ -45,74 +39,6 @@ pub(super) fn parse_local_wallet_profile(profile: Value) -> Result<LocalWalletPr
 pub(super) fn resolve_local_wallet_profile(
     profile: Value,
     action: &str,
-    require_config: bool,
-) -> Result<ResolvedLocalWalletProfile> {
-    resolve_local_wallet_profile_with_requirements(
-        profile,
-        action,
-        WalletHomeRequirements {
-            require_config,
-            require_storage: false,
-        },
-    )
-}
-
-pub(super) fn resolve_local_wallet_accounts_profile(
-    profile: Value,
-) -> Result<ResolvedLocalWalletProfile> {
-    resolve_local_wallet_profile_with_requirements(
-        profile,
-        "list wallet accounts",
-        WalletHomeRequirements {
-            require_config: true,
-            require_storage: true,
-        },
-    )
-}
-
-pub(super) fn resolve_local_wallet_create_profile(
-    profile: Value,
-) -> Result<ResolvedLocalWalletProfile> {
-    resolve_local_wallet_profile_with_requirements(
-        profile,
-        "create wallet account",
-        WalletHomeRequirements {
-            require_config: true,
-            require_storage: true,
-        },
-    )
-}
-
-pub(super) fn resolve_local_wallet_command_profile(
-    profile: Value,
-) -> Result<ResolvedLocalWalletProfile> {
-    resolve_local_wallet_profile_with_requirements(
-        profile,
-        "run wallet command",
-        WalletHomeRequirements {
-            require_config: true,
-            require_storage: true,
-        },
-    )
-}
-
-pub(super) fn resolve_local_wallet_send_profile(
-    profile: Value,
-) -> Result<ResolvedLocalWalletProfile> {
-    resolve_local_wallet_profile_with_requirements(
-        profile,
-        "send wallet transaction",
-        WalletHomeRequirements {
-            require_config: true,
-            require_storage: true,
-        },
-    )
-}
-
-fn resolve_local_wallet_profile_with_requirements(
-    profile: Value,
-    action: &str,
-    requirements: WalletHomeRequirements,
 ) -> Result<ResolvedLocalWalletProfile> {
     let profile = parse_local_wallet_profile(profile)?;
     let wallet_binary = profile.wallet_binary.trim();
@@ -123,7 +49,8 @@ fn resolve_local_wallet_profile_with_requirements(
         bail!("wallet binary is not reachable");
     }
 
-    let wallet_home = resolve_wallet_home_from_input(&profile, action, requirements)?;
+    let wallet_home = resolve_wallet_home_from_input(&profile, action)?;
+    ensure_cli_storage(Path::new(&wallet_home.path))?;
 
     Ok(ResolvedLocalWalletProfile {
         wallet_binary: wallet_binary.to_owned(),
@@ -132,24 +59,47 @@ fn resolve_local_wallet_profile_with_requirements(
     })
 }
 
+pub(super) fn wallet_password_available() -> bool {
+    #[cfg(feature = "local-wallet-runtime")]
+    {
+        env::var_os(::wallet::PASSWORD_ENV_VAR)
+            .is_some_and(|value| value.to_str().is_some_and(|text| !text.is_empty()))
+    }
+    #[cfg(not(feature = "local-wallet-runtime"))]
+    {
+        false
+    }
+}
+
+pub(super) fn ensure_cli_storage(home: &Path) -> Result<()> {
+    // Match the LEZ storage layout discriminator even in builds without the Rust wallet.
+    // Ignore the contents so no key or balance needs to be decoded for this check.
+    #[derive(Deserialize)]
+    struct Layout {
+        #[serde(default)]
+        ciphertext: Option<serde::de::IgnoredAny>,
+    }
+    let file = fs::File::open(home.join("storage.json")).context("cannot open wallet storage")?;
+    let layout: Layout = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|_| anyhow::anyhow!("cannot identify wallet storage format"))?;
+    if layout.ciphertext.is_some() {
+        bail!(
+            "encrypted wallet storage is unsupported by the non-interactive wallet CLI. Inspector does not forward passwords to wallet executables"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "local-wallet-runtime")]
 pub(super) fn resolve_instruction_wallet_home(profile: Value) -> Result<PathBuf> {
     let profile = parse_local_wallet_profile(profile)?;
-    let wallet_home = resolve_wallet_home_from_input(
-        &profile,
-        "send IDL instruction",
-        WalletHomeRequirements {
-            require_config: true,
-            require_storage: true,
-        },
-    )?;
+    let wallet_home = resolve_wallet_home_from_input(&profile, "send IDL instruction")?;
     Ok(PathBuf::from(wallet_home.path))
 }
 
 fn resolve_wallet_home_from_input(
     profile: &LocalWalletProfileInput,
     action: &str,
-    requirements: WalletHomeRequirements,
 ) -> Result<ResolvedWalletHome> {
     let explicit_home = profile.wallet_home.trim();
     let env_wallet_home = wallet_home_from_environment();
@@ -167,10 +117,10 @@ fn resolve_wallet_home_from_input(
     if !wallet_home_path.is_dir() {
         bail!("wallet home directory is not reachable");
     }
-    if requirements.require_config && !wallet_home_is_configured(wallet_home_path) {
+    if !wallet_home_is_configured(wallet_home_path) {
         bail!("wallet home missing wallet_config.json");
     }
-    if requirements.require_storage && !wallet_home_path.join("storage.json").is_file() {
+    if !wallet_home_path.join("storage.json").is_file() {
         bail!("wallet home missing storage.json");
     }
     Ok(ResolvedWalletHome {

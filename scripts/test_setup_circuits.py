@@ -28,6 +28,7 @@ def load_module():
 setup_circuits = load_module()
 
 import build_artifacts
+import build_pipeline
 
 
 class DecodeSriTests(unittest.TestCase):
@@ -161,65 +162,63 @@ class SetupCircuitsTests(unittest.TestCase):
             )
             self.assertEqual((install_dir / "proof.bin").read_bytes(), b"fresh")
 
-    def test_main_uses_archive_hash(self) -> None:
-        target = {
-            "os": "linux",
-            "arch": "x86_64",
-            "archiveHash": "sha256-archive",
-            "sourceHash": "sha256-source",
-        }
+    def test_main_installs_verified_versioned_caches(self) -> None:
+        catalog = build_artifacts.load_catalog()
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
+            archives = root / "archives"
+            archives.mkdir()
+            for key in ("circuits", "lezCircuits", "testnetV02Circuits"):
+                bundle = catalog[key]
+                data, sri = self._archive_bytes(key.encode())
+                bundle["targets"]["x86_64-linux"]["archiveHash"] = sri
+                name = f"logos-blockchain-circuits-{bundle['release']}-linux-x86_64.tar.gz"
+                (archives / name).write_bytes(data)
             with (
-                mock.patch.object(setup_circuits, "load_catalog", return_value={}),
-                mock.patch.object(setup_circuits, "circuits_release", return_value="v0.5.3"),
-                mock.patch.object(setup_circuits, "current_target", return_value=target),
-                mock.patch.object(setup_circuits, "circuit_artifact_name", return_value="circuits.tar.gz"),
-                mock.patch.object(setup_circuits, "circuit_artifact_url", return_value="https://example.test/circuits.tar.gz"),
-                mock.patch.object(setup_circuits, "setup_circuits") as install,
+                mock.patch.object(setup_circuits, "load_catalog", return_value=catalog),
+                mock.patch.object(setup_circuits.platform, "system", return_value="Linux"),
+                mock.patch.object(setup_circuits.platform, "machine", return_value="x86_64"),
+                mock.patch.object(setup_circuits, "download_archive") as download,
             ):
-                self.assertEqual(
-                    setup_circuits.main(
-                        [
-                            "--install-dir",
-                            str(root / "install"),
-                            "--cache-dir",
-                            str(root / "cache"),
-                        ]
-                    ),
-                    0,
-                )
+                self.assertEqual(setup_circuits.main(["--install-dir", tmp, "--cache-dir", str(archives)]), 0)
+                download.assert_not_called()
+            for key in ("circuits", "lezCircuits", "testnetV02Circuits"):
+                release = catalog[key]["release"]
+                path = root / "logos" / "blockchain" / f"logos-blockchain-circuits-{release}-linux-x86_64"
+                self.assertEqual((path / "proof.bin").read_bytes(), key.encode())
 
-        self.assertEqual(install.call_args.kwargs["expected_archive_hash"], target["archiveHash"])
+    def test_ci_cargo_profiles_set_cache_and_clears_single_version_override(self) -> None:
+        with (
+            mock.patch.dict(build_pipeline.os.environ, {"LBC_ROOT_DIR": "/old"}),
+            mock.patch.object(build_pipeline.subprocess, "run") as run,
+            mock.patch.object(build_pipeline, "write_timing_summary"),
+            mock.patch("builtins.print"),
+        ):
+            run.return_value.returncode = 0
+            for profile in ("ci-rust", "ci-generated", "ci-cli"):
+                with self.subTest(profile=profile):
+                    run.reset_mock()
+                    self.assertEqual(build_pipeline.run_profile(profile), 0)
+                    setup, *cargo = run.call_args_list
+                    self.assertIn("scripts/setup-circuits.py", setup.args[0])
+                    for call in cargo:
+                        env = call.kwargs["env"]
+                        self.assertEqual(env["XDG_CACHE_HOME"], setup.args[0][-1])
+                        self.assertNotIn("LBC_ROOT_DIR", env)
 
 
 class BuildArtifactCatalogTests(unittest.TestCase):
     def catalog(self) -> dict:
-        return {
-            "circuits": {
-                "repo": "example/circuits",
-                "release": "v0.5.3",
-                "targets": {
-                    "x86_64-linux": {
-                        "os": "linux",
-                        "arch": "x86_64",
-                        "archiveHash": "sha256-archive",
-                        "sourceHash": "sha256-source",
-                    }
-                },
-            },
-            "rapidsnark": {
-                "version": "0.0.8",
-                "cargoRev": "revision",
-                "targets": {"x86_64-linux": {"url": "https://example.test/rapidsnark.zip", "hash": "sha256-hash"}},
-            },
-            "lez": {
-                "repo": "example/lez",
-                "cargoRev": "revision",
-                "revision": "revision",
-                "sourceHash": "sha256-source",
-            },
-        }
+        catalog = build_artifacts.load_catalog()
+        target = catalog["circuits"]["targets"]["x86_64-linux"]
+        target.update(archiveHash="sha256-archive", sourceHash="sha256-source")
+        return catalog
+
+    def test_release_metadata_is_encoded_in_github_urls_only(self) -> None:
+        catalog = self.catalog()
+        target = build_artifacts.circuit_target_by_platform(catalog, "linux", "x86_64")
+        url = build_artifacts.circuit_artifact_url(catalog, "v1.0.0+build", target)
+        self.assertTrue(url.endswith("/v1.0.0%2Bbuild/logos-blockchain-circuits-v1.0.0%2Bbuild-linux-x86_64.tar.gz"))
 
     def test_target_exposes_archive_and_source_hashes(self) -> None:
         target = build_artifacts.circuit_target_by_platform(self.catalog(), "linux", "x86_64")
@@ -235,6 +234,44 @@ class BuildArtifactCatalogTests(unittest.TestCase):
                     f"circuits.targets.x86_64-linux.{key} is required",
                     build_artifacts.catalog_shape_errors(catalog),
                 )
+
+    def test_catalog_rejects_forked_sdks(self) -> None:
+        for sdk in ("lez", "blockchain", "zoneSdk", "circuits"):
+            with self.subTest(sdk=sdk):
+                catalog = self.catalog()
+                official = catalog[sdk]["repo"]
+                catalog[sdk]["repo"] = official.replace("logos-blockchain/", "fork/")
+                self.assertIn(f"{sdk}.repo must be {official}", build_artifacts.catalog_shape_errors(catalog))
+
+    def test_lock_rejects_mixed_transitive_sources(self) -> None:
+        catalog = build_artifacts.load_catalog()
+        lockfile = (build_artifacts.ROOT / "Cargo.lock").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sdk in ("lez", "blockchain", "zoneSdk", "circuits"):
+                repo = catalog[sdk]["repo"]
+                for unexpected in (repo.replace("logos-blockchain/", "fork/"), repo):
+                    with self.subTest(sdk=sdk, repo=unexpected):
+                        source = f"git+https://github.com/{unexpected}.git?rev=other#other"
+                        (root / "Cargo.lock").write_text(
+                            lockfile + f'\n[[package]]\nname = "transitive"\nsource = "{source}"\n'
+                        )
+                        self.assertIn(
+                            f"Cargo.lock contains an unexpected {sdk} source: {source}",
+                            build_artifacts.BuildArtifacts(root).cargo_lock_errors(catalog),
+                        )
+
+    def test_lock_requires_both_workspace_releases_and_separate_testnet_release(self) -> None:
+        checker = build_artifacts.BuildArtifacts(build_artifacts.ROOT)
+        self.assertEqual(checker.validate(), [])
+        for bundle in ("circuits", "lezCircuits", "testnetV02Circuits"):
+            with self.subTest(bundle=bundle):
+                altered = build_artifacts.load_catalog()
+                altered[bundle]["release"] = "v99.0.0"
+                with mock.patch.object(build_artifacts, "load_catalog", return_value=altered):
+                    errors = checker.validate()
+                lock = "crates/testnet-v02-helper/Cargo.lock" if bundle == "testnetV02Circuits" else "Cargo.lock"
+                self.assertTrue(any(error.startswith(f"{lock} circuits") for error in errors))
 
     def test_nix_circuit_fetch_requires_source_hash(self) -> None:
         source_hash = """

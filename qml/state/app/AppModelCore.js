@@ -1,6 +1,7 @@
 .import "../../services/BridgeHelpers.js" as BridgeHelpers
 .import "../runtime/RuntimeOperationLifecycle.js" as RuntimeOperationLifecycle
 .import "PageRegistry.js" as PageRegistry
+.import "../programs/ProgramOperationDetails.js" as ProgramOperationDetails
 
 function handleNetworkConfigurationChanged(root) {
     resetDashboardConfiguration(root)
@@ -740,12 +741,16 @@ function decodeTransactionSummaryAsync(root, summary, idlJson, callback) {
     }
 }
 
-function decodeInstructionAsync(root, programId, instructionWords, idlJson,
+function decodeInstructionAsync(root, programId, payload, idlJson,
         accounts, callback) {
+    if (!Array.isArray(payload) && (!payload || !ProgramOperationDetails.validMessageHex(payload.messageHex))) {
+        callback({ ok: false, error: qsTr("Invalid instruction payload.") })
+        return null
+    }
     with (root) {
         return requestModuleAsync(inspectorModule, "decodeInstruction", [
             String(programId || ""),
-            Array.isArray(instructionWords) ? instructionWords : [],
+            Array.isArray(payload) ? payload : { messageHex: payload.messageHex },
             String(idlJson || ""),
             Array.isArray(accounts) ? accounts : []
         ], qsTr("Instruction decode"), false, callback)

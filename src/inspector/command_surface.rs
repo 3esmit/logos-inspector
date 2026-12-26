@@ -441,7 +441,7 @@ mod tests {
         thread,
     };
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Result, bail};
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
     use serde_json::json;
     use sha2::{Digest as _, Sha256};

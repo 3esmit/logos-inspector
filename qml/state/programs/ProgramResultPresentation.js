@@ -145,7 +145,13 @@ function isIdlReport(value) {
 function isProgramFile(value) {
     return value && typeof value === "object" && !Array.isArray(value)
         && value.program_id_hex !== undefined
-        && value.deployment_tx_hash !== undefined
+        && (value.segment_count !== undefined || value.deployment_tx_hash !== undefined)
+}
+
+function deploymentFeeText(config) {
+    return config.payer
+        ? qsTr("%1 pays the fees for all %2 transactions.").arg(config.payer).arg(config.segments.length + 1)
+        : qsTr("Each segment account and the header account pay their own fee.")
 }
 
 function isEventDecodeReport(value) {
@@ -223,9 +229,17 @@ function programFileRows(page) {
         { label: qsTr("Path"), value: page.valueText(value.path), linkKind: "" },
         { label: qsTr("Bytecode"), value: qsTr("%1 bytes").arg(page.numberText(value.bytecode_len)), linkKind: "" },
         { label: qsTr("Program ID (0x)"), value: page.valueText(value.program_id_hex), linkKind: "program" },
-        { label: qsTr("Program ID"), value: page.valueText(value.program_id_base58), linkKind: "" },
-        { label: qsTr("Deployment tx"), value: page.valueText(value.deployment_tx_hash), linkKind: "transaction" }
+        { label: qsTr("Program ID"), value: page.valueText(value.program_id_base58), linkKind: "" }
     ]
+    if (value.segment_count !== undefined) {
+        rows.splice(2, 0, { label: qsTr("Segment accounts required"), value: page.numberText(value.segment_count), linkKind: "" })
+    }
+    if (value.program_account_id) {
+        rows.push({ label: qsTr("Program header account"), value: page.valueText(value.program_account_id), linkKind: "account" })
+    }
+    if (value.deployment_tx_hash) {
+        rows.push({ label: qsTr("Deployment tx"), value: page.valueText(value.deployment_tx_hash), linkKind: "transaction" })
+    }
     if (String(value.source || "") === "local_wallet_cli") {
         rows.unshift({ label: qsTr("Deploy status"), value: page.valueText(value.status), linkKind: "" })
         rows.push({ label: qsTr("Wallet command"), value: page.valueText(value.command), linkKind: "" })

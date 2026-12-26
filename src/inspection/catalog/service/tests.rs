@@ -626,7 +626,7 @@ impl CatalogIdentityRebinder for CountingRebinder {
             let _previous_calls = self.calls.fetch_add(1, AtomicOrdering::AcqRel);
             if self
                 .failures
-                .fetch_update(
+                .try_update(
                     AtomicOrdering::AcqRel,
                     AtomicOrdering::Acquire,
                     |remaining| remaining.checked_sub(1),

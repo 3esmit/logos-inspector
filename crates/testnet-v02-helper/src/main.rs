@@ -104,11 +104,20 @@ async fn submit_private_idl(request: SubmitPrivateIdlRequest) -> Result<HelperSu
         request.sequencer_endpoint.as_deref(),
     )?;
     verify_testnet_v02_profile(&wallet).await?;
+    for account in &request.accounts {
+        if account.signer && matches!(account.privacy, HelperAccountPrivacy::Public) {
+            let account_id = lee_testnet_v02::AccountId::new(account.account_id);
+            if wallet.get_account_public_signing_key(account_id).is_none() {
+                bail!(
+                    "Required public signer {account_id} is not controlled by the selected local wallet"
+                );
+            }
+        }
+    }
     if requires_private_state_sync(&request.accounts) {
-        wallet
-            .sync_to_latest_block()
-            .await
-            .context("failed to synchronize private wallet state before building the instruction")?;
+        wallet.sync_to_latest_block().await.context(
+            "failed to synchronize private wallet state before building the instruction",
+        )?;
     }
     let program =
         load_program_with_dependencies(&request.program_binary, &request.dependency_binaries)?;

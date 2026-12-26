@@ -1,7 +1,56 @@
 {
   "circuits": {
     "repo": "logos-blockchain/logos-blockchain-circuits",
+    "release": "v0.8.0-rc.1+putxos.2",
+    "revision": "d10d512253fe7d6a00d5eaeebb6d5d53d6542f63",
+    "targets": {
+      "x86_64-linux": {
+        "os": "linux",
+        "arch": "x86_64",
+        "archiveHash": "sha256-uNuYEJHlpaEz49i9p3Dfw1wWmiJHwrA2bVbb6iCwJbM=",
+        "sourceHash": "sha256-iiB45q40ul4Jmpr20ESS+k9pHxK5UmB96x1iwGbE3K8="
+      },
+      "aarch64-linux": {
+        "os": "linux",
+        "arch": "aarch64",
+        "archiveHash": "sha256-zjX60oIO8e2b2+05H70fOzZ8Kda6aG2fGUiAoxjfv48=",
+        "sourceHash": "sha256-1fTJ4CpdhfPS6xLkuSTTUF+KNMUWnCkHDulclk936Xo="
+      },
+      "aarch64-darwin": {
+        "os": "macos",
+        "arch": "aarch64",
+        "archiveHash": "sha256-qhcMuA1kPQoaScbtIuwidzPPZJlNru/4wszuFdLGYy4=",
+        "sourceHash": "sha256-3Gvo0y/WqYk2ni6kVZo2J04cvH+EtGMnN6kXvQ5PIKg="
+      }
+    }
+  },
+  "lezCircuits": {
+    "release": "v0.5.7",
+    "revision": "ebf7ddf5b5b625ef4ea7c803171c670beebd05ef",
+    "targets": {
+      "x86_64-linux": {
+        "os": "linux",
+        "arch": "x86_64",
+        "archiveHash": "sha256-kqDGrYENSGYxUYt7myR6K2b2avb4+N3OOBrLvf7cD38=",
+        "sourceHash": "sha256-HAFsUS6Y03qVZ1wdyJkFaF3GZKVciGBrcSbW4JtjWKY="
+      },
+      "aarch64-linux": {
+        "os": "linux",
+        "arch": "aarch64",
+        "archiveHash": "sha256-Hqo+M52F10HdcDFMStRbfuZ8K6r2xV41FwgBFhw3LXs=",
+        "sourceHash": "sha256-9oCIO94J6KCu9EwX23+LyVvo26LGOq9Wp5rdzV5Wum4="
+      },
+      "aarch64-darwin": {
+        "os": "macos",
+        "arch": "aarch64",
+        "archiveHash": "sha256-daUohb87Oq1RNFf5Kf5IQs1Rs8RiJuFF8hoIWLuLSyU=",
+        "sourceHash": "sha256-Uo6DHJMY6UDzTqK6EH55BvPnlHE+kWYRi4wbAyWMmOU="
+      }
+    }
+  },
+  "testnetV02Circuits": {
     "release": "v0.5.3",
+    "revision": "127626881faa975aa8e9868422cf6bbb08fcb512",
     "targets": {
       "x86_64-linux": {
         "os": "linux",
@@ -46,14 +95,21 @@
     }
   },
   "lez": {
-    "repo": "3esmit/logos-execution-zone",
-    "cargoRev": "e37876a64028a335eb693198a1ed6a0e875ec5b4",
-    "revision": "e37876a64028a335eb693198a1ed6a0e875ec5b4",
-    "sourceHash": "sha256-ltLcysXUdVUXAe25Tl8x7e7ZsTzj1sHlyS3glp97TAo="
+    "repo": "logos-blockchain/logos-execution-zone",
+    "cargoRev": "347821138182b9daf09b5a8472ef003d959f51b2",
+    "revision": "347821138182b9daf09b5a8472ef003d959f51b2",
+    "sourceHash": "sha256-mA9stV3aha0PIpnEsltpwwT9ccGvqa42kFpXbw1F0QU="
   },
   "blockchain": {
-    "repo": "3esmit/logos-blockchain",
-    "cargoRev": "d8711bbc3d43d3ef9755ef9b73af32fd0f703160",
-    "revision": "d8711bbc3d43d3ef9755ef9b73af32fd0f703160"
+    "repo": "logos-blockchain/logos-blockchain",
+    "cargoRev": "91ba15d6f5c06131d88fe99d897c26ce4b360f0d",
+    "revision": "91ba15d6f5c06131d88fe99d897c26ce4b360f0d"
+  },
+  "zoneSdk": {
+    "repo": "logos-blockchain/logos-zone-sdk",
+    "tag": "v0.2.1",
+    "revision": "eadf3eb16191064b58e8e86e0de932a935ad26ce",
+    "blockchainTag": "0.4.0",
+    "blockchainRevision": "445493b010c45601f4f38fb99e4b124f0668aa1c"
   }
 }

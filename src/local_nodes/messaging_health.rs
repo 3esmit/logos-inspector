@@ -123,7 +123,6 @@ fn from_http_response(response: &[u8]) -> MessagingHealth {
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{Read as _, Write as _},
         net::{Ipv4Addr, TcpListener},
         thread,
     };

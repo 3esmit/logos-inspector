@@ -1,4 +1,7 @@
-use super::{LocalWalletInstructionReport, ResolvedInstructionAccount, model::PreparedInstruction};
+use super::{
+    LocalWalletInstructionReport, ResolvedInstructionAccount,
+    model::{InstructionPayload, PreparedInstruction},
+};
 use crate::wallet::unix_time_text;
 
 pub(super) fn report_from_prepared(
@@ -8,11 +11,32 @@ pub(super) fn report_from_prepared(
     shared_secret_count: Option<usize>,
 ) -> LocalWalletInstructionReport {
     let submitted_at = tx_hash.as_ref().map(|_| unix_time_text());
+    let (program_account_id, root_account, message_hex, instruction_words, size) =
+        match prepared.payload {
+            InstructionPayload::Actor {
+                program,
+                root,
+                message,
+            } => (
+                Some(program.to_string()),
+                prepared
+                    .accounts
+                    .get(root)
+                    .map(|account| account.name.clone()),
+                Some(hex::encode(&message)),
+                Vec::new(),
+                format!("{} Borsh byte(s)", message.len()),
+            ),
+            InstructionPayload::TestnetV02(words) => {
+                let size = format!("{} RISC0 word(s)", words.len());
+                (None, None, None, words, size)
+            }
+        };
     let operation_detail = instruction_operation_detail(
         prepared.mode.as_str(),
         &prepared.instruction,
         tx_hash.as_deref(),
-        prepared.instruction_words.len(),
+        &size,
         status == "submitted" && prepared.mode.as_str() == "private",
     );
     LocalWalletInstructionReport {
@@ -25,6 +49,10 @@ pub(super) fn report_from_prepared(
         operation_detail,
         program_binary_required: prepared.program_binary_required,
         program_binary: prepared.program_binary,
+        fee_payer: prepared.fee_payer.map(|(privacy, account)| match privacy {
+            super::model::AccountPrivacy::Public => format!("Public/{account}"),
+            super::model::AccountPrivacy::Private => format!("Private/{account}"),
+        }),
         accounts: prepared
             .accounts
             .into_iter()
@@ -34,16 +62,18 @@ pub(super) fn report_from_prepared(
                 privacy: account.privacy.as_str().to_owned(),
                 signer: account.signer,
                 rest: account.rest,
-                pda: account.pda,
+                pda: account.pda.is_some(),
             })
             .collect(),
         args: prepared.args,
-        instruction_words_hex: prepared
-            .instruction_words
+        program_account_id,
+        root_account,
+        message_hex,
+        instruction_words_hex: instruction_words
             .iter()
             .map(|word| format!("{word:08x}"))
             .collect(),
-        instruction_words: prepared.instruction_words,
+        instruction_words,
         tx_hash,
         shared_secret_count,
         private_sync_pending: status == "submitted" && prepared.mode.as_str() == "private",
@@ -55,7 +85,7 @@ fn instruction_operation_detail(
     mode: &str,
     instruction: &str,
     tx_hash: Option<&str>,
-    word_count: usize,
+    size: &str,
     private_sync_pending: bool,
 ) -> String {
     if let Some(tx_hash) = tx_hash.filter(|value| !value.is_empty()) {
@@ -66,7 +96,7 @@ fn instruction_operation_detail(
             detail
         };
     }
-    format!("{mode} {instruction}, {word_count} word(s)")
+    format!("{mode} {instruction}, {size}")
 }
 
 fn short_hash(value: &str) -> String {

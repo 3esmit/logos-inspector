@@ -666,24 +666,27 @@ mod tests {
             bail!("verified CLI Delivery did not expose Store queries: {cli}");
         }
 
-        let mut alternate_metadata_signature = cli_module_info();
-        *alternate_metadata_signature
-            .pointer_mut("/methods/0/signature")
-            .context("Delivery metadata has no Store signature")? =
-            json!("storeQuery(QString,QString,qlonglong)");
-        let cli_alternate_signature = delivery_capability(
-            CapabilityBuildMode::Standalone,
-            "logoscore_cli_delivery_module",
-            None,
-            Some("/dns4/provider.example/tcp/30303/p2p/peer"),
-            Some(alternate_metadata_signature),
-        )?;
-        if unavailable_contains(&cli_alternate_signature, "delivery.store.query") {
-            bail!(
-                "compatible CLI Delivery metadata spelling did not expose Store queries: {cli_alternate_signature}"
-            );
+        for signature in [
+            "storeQuery(tstr,tstr,int)",
+            "storeQuery(QString,QString,qlonglong)",
+        ] {
+            let mut alternate_metadata_signature = cli_module_info();
+            *alternate_metadata_signature
+                .pointer_mut("/methods/0/signature")
+                .context("Delivery metadata has no Store signature")? = json!(signature);
+            let cli_alternate_signature = delivery_capability(
+                CapabilityBuildMode::Standalone,
+                "logoscore_cli_delivery_module",
+                None,
+                Some("/dns4/provider.example/tcp/30303/p2p/peer"),
+                Some(alternate_metadata_signature),
+            )?;
+            if unavailable_contains(&cli_alternate_signature, "delivery.store.query") {
+                bail!(
+                    "compatible CLI Delivery metadata spelling did not expose Store queries: {cli_alternate_signature}"
+                );
+            }
         }
-
         let mut incompatible_module_info = cli_module_info();
         *incompatible_module_info
             .pointer_mut("/methods/0/signature")
@@ -815,12 +818,12 @@ mod tests {
                             {
                                 "isInvokable": true,
                                 "name": "uploadUrl",
-                                "signature": "uploadUrl(QString,int)"
+                                "signature": "uploadUrl(tstr,int,bool)"
                             },
                             {
                                 "isInvokable": true,
                                 "name": "uploadCancel",
-                                "signature": "uploadCancel(QString)"
+                                "signature": "uploadCancel(tstr)"
                             }
                         ],
                         "events": [
@@ -830,7 +833,7 @@ mod tests {
                             },
                             {
                                 "name": "storageUploadDone",
-                                "signature": "storageUploadDone(QString)"
+                                "signature": "storageUploadDone(tstr)"
                             }
                         ]
                     }
@@ -1012,6 +1015,11 @@ mod tests {
                 "/module_info/value/methods/3/isInvokable",
                 json!(false),
                 "non-invokable upload method",
+            ),
+            (
+                "/module_info/value/methods/3/signature",
+                json!("uploadUrl(QString,int)"),
+                "upload without an advertise argument",
             ),
             (
                 "/module_info/value/methods/4/signature",

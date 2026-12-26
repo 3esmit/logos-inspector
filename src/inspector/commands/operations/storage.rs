@@ -865,7 +865,7 @@ fn interruption(control: &OperationControl) -> OperationInterrupted {
 mod tests {
     use std::{
         fs,
-        io::{Read as _, Write as _},
+        io::Read as _,
         net::TcpListener,
         sync::{
             Arc, Mutex,
@@ -876,7 +876,7 @@ mod tests {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
-    use anyhow::{Context as _, Result};
+    use anyhow::Result;
     use serde_json::json;
 
     use super::*;

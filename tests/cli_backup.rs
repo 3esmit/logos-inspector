@@ -773,7 +773,7 @@ fn assert_cli_backup_signal_cleanup(
              printf '%s' \"$!\" > {descendant_pid}\n\
              trap 'sleep {watch_stop_delay}; touch {watch_stopped}; exit 0' TERM INT\n\
              printf '%s\\n' '{{\"type\":\"subscription_ready\",\"protocol\":\"logoscore.watch\",\"version\":1,\"module\":\"storage_module\",\"event\":\"storageDownloadDoneV2\"}}'\n\
-             while :; do sleep 1; done ;;\n\
+             wait \"$!\" ;;\n\
            call)\n\
              case \"$3\" in\n\
                downloadProtocol) printf '%s\\n' '{{\"status\":\"ok\",\"result\":{{\"success\":true,\"value\":{{\"protocol\":\"logos.storage.download\",\"version\":2,\"moduleOperationIdOwner\":\"caller\",\"cancelTimeoutMs\":15000,\"maxDownloadBytes\":1073741824}},\"error\":null}}}}' ;;\n\
@@ -812,7 +812,7 @@ fn assert_cli_backup_signal_cleanup(
     write_executable_script(&program, script)?;
 
     let instance_id = format!(
-        "cli-backup-signal-{}-{cleanup_outcome}-{}",
+        "cli-backup-signal-{}-{cleanup_outcome}-{watch_stop_delay}-{}",
         label.to_ascii_lowercase(),
         std::process::id()
     );

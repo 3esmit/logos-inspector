@@ -346,6 +346,8 @@ mod tests {
             account_ids: Vec::new(),
             nonces: Vec::new(),
             instruction_data: Vec::new(),
+            program_account_id: None,
+            message_bytes: None,
             bytecode_len: None,
             raw_signature_valid: None,
             message_prehash: None,

@@ -72,7 +72,7 @@ pub async fn indexer_account_at_block(
     endpoint: &str,
     account_id: &str,
     block_id: u64,
-) -> Result<AccountReport> {
+) -> Result<Option<AccountReport>> {
     let account_id = crate::parse_account_id(account_id)?.to_string();
     let response = raw_json_rpc(
         endpoint,
@@ -81,7 +81,11 @@ pub async fn indexer_account_at_block(
     )
     .await
     .with_context(|| format!("failed to fetch indexer account {account_id} at block {block_id}"))?;
-    if json_rpc_method_is_unavailable(&response) {
+    indexer_account_response(&response, &account_id)
+}
+
+fn indexer_account_response(response: &Value, account_id: &str) -> Result<Option<AccountReport>> {
+    if json_rpc_method_is_unavailable(response) {
         return Err(super::evidence_capability_error(
             "Indexer does not expose historical account reads",
         ));
@@ -91,15 +95,13 @@ pub async fn indexer_account_at_block(
             "Indexer historical account read returned an RPC error",
         ));
     }
-    let result = response.get("result").cloned().ok_or_else(|| {
+    let result = response.get("result").ok_or_else(|| {
         super::evidence_protocol_error("Indexer historical account read omitted its result")
     })?;
     if result.is_null() {
-        return Err(super::evidence_protocol_error(
-            "Indexer historical account read returned no account",
-        ));
+        return Ok(None);
     }
-    indexer_account_report(&result, &account_id)
+    indexer_account_report(result, account_id).map(Some)
 }
 
 fn json_rpc_method_is_unavailable(response: &Value) -> bool {
@@ -168,7 +170,29 @@ mod tests {
     use anyhow::Result;
     use serde_json::json;
 
-    use super::indexer_runtime_status_response;
+    use super::{indexer_account_response, indexer_runtime_status_response};
+
+    #[test]
+    fn historical_account_only_accepts_explicit_null_as_absent() -> Result<()> {
+        let id = lee::AccountId::new([9; 32]).to_string();
+        anyhow::ensure!(indexer_account_response(&json!({"result": null}), &id)?.is_none());
+        for invalid in [
+            json!({}),
+            json!({"result": {}}),
+            json!({"result": null, "error":{"code":-1}}),
+        ] {
+            anyhow::ensure!(
+                indexer_account_response(&invalid, &id).is_err(),
+                "accepted invalid historical account response {invalid}"
+            );
+        }
+        let rpc = indexer_service_protocol::Account::from(lee::Account::funded(25));
+        let Some(report) = indexer_account_response(&json!({"result":rpc}), &id)? else {
+            anyhow::bail!("missing historical actor account")
+        };
+        anyhow::ensure!(report.balance == "25");
+        Ok(())
+    }
 
     #[test]
     fn runtime_status_response_preserves_caught_up_state() -> Result<()> {

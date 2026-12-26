@@ -1,11 +1,9 @@
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use common::transaction::LeeTransaction;
-use k256::ecdsa::signature::hazmat::PrehashVerifier as _;
-use lee::{PublicKey, program::Program, public_transaction::Message as PublicMessage};
+use lee::SignedTransaction as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
-use super::programs::{program_id_base58_from_hex, program_id_hex};
+use super::programs::program_id_base58_from_hex;
 use crate::{
     InstructionDecodeReport,
     program_decode::{
@@ -19,9 +17,15 @@ pub struct TransactionSummary {
     pub hash: String,
     pub kind: String,
     pub program_id_hex: Option<String>,
+    /// LEZ v0.4 dispatches to a program account, whose image can change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_account_id: Option<String>,
     pub account_ids: Vec<String>,
     pub nonces: Vec<String>,
     pub instruction_data: Vec<u32>,
+    /// Borsh root message. Never treat these bytes as legacy RISC Zero words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_bytes: Option<Vec<u8>>,
     pub bytecode_len: Option<usize>,
     pub raw_signature_valid: Option<bool>,
     pub message_prehash: Option<String>,
@@ -94,64 +98,37 @@ pub struct TransactionInspectionRow {
 
 #[must_use]
 pub fn summarize_transaction(tx: &LeeTransaction) -> TransactionSummary {
-    match tx {
-        LeeTransaction::ProgramDeployment(tx) => {
-            let bytecode = tx.clone().into_message().into_bytecode();
-            let program_id_hex = Program::new(bytecode.clone().into())
-                .ok()
-                .map(|program| program_id_hex(program.id()));
-            TransactionSummary {
-                hash: hex::encode(tx.hash()),
-                kind: "ProgramDeployment".to_owned(),
-                program_id_hex,
-                account_ids: vec![],
-                nonces: vec![],
-                instruction_data: vec![],
-                bytecode_len: Some(bytecode.len()),
-                raw_signature_valid: None,
-                message_prehash: None,
-                prehash_signature_valid: None,
-            }
-        }
-        LeeTransaction::Public(tx) => {
-            let prehash = public_message_prehash(tx.message()).ok();
-            TransactionSummary {
-                hash: hex::encode(tx.hash()),
-                kind: "Public".to_owned(),
-                program_id_hex: Some(program_id_hex(tx.message().program_id)),
-                account_ids: tx
-                    .message()
-                    .account_ids
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect(),
-                nonces: tx
-                    .message()
-                    .nonces
-                    .iter()
-                    .map(|nonce| nonce.0.to_string())
-                    .collect(),
-                instruction_data: tx.message().instruction_data.clone(),
-                bytecode_len: None,
-                raw_signature_valid: Some(tx.witness_set().is_valid_for(tx.message())),
-                message_prehash: prehash.map(hex::encode),
-                prehash_signature_valid: public_message_prehash(tx.message())
-                    .ok()
-                    .map(|hash| prehash_witness_set_is_valid(tx.witness_set(), &hash)),
-            }
-        }
-        LeeTransaction::PrivacyPreserving(tx) => TransactionSummary {
-            hash: hex::encode(tx.hash()),
-            kind: "PrivacyPreserving".to_owned(),
-            program_id_hex: None,
-            account_ids: vec![],
-            nonces: vec![],
-            instruction_data: vec![],
-            bytecode_len: None,
-            raw_signature_valid: None,
-            message_prehash: None,
-            prehash_signature_valid: None,
-        },
+    let (kind, root, nonces) = match tx {
+        LeeTransaction::Public(tx) => ("Public", Some(&tx.message().execution.root), tx.nonces()),
+        LeeTransaction::PrivacyPreserving(tx) => (
+            "PrivacyPreserving",
+            tx.message().execution.public_root.as_ref(),
+            tx.nonces(),
+        ),
+    };
+    // The SDK returns a set in unspecified order. Keep the root receiver
+    // first, then the remaining public accounts in a reproducible order.
+    let mut accounts = tx.affected_public_account_ids();
+    accounts.sort_unstable();
+    if let Some(root) = root {
+        accounts.retain(|id| id != &root.to.account_id);
+        accounts.insert(0, root.to.account_id);
+    }
+    TransactionSummary {
+        hash: tx.hash().to_string(),
+        kind: kind.to_owned(),
+        program_id_hex: None,
+        program_account_id: root.map(|root| root.to.program_account_id.to_string()),
+        account_ids: accounts.iter().map(ToString::to_string).collect(),
+        nonces: nonces.values().map(|nonce| nonce.0.to_string()).collect(),
+        instruction_data: Vec::new(),
+        message_bytes: root.map(|root| root.message.clone()),
+        bytecode_len: None,
+        // A v0.4 signature binds the zone id and rotating signing keys.
+        // Standalone transaction bytes cannot authenticate those keys.
+        raw_signature_valid: None,
+        message_prehash: None,
+        prehash_signature_valid: None,
     }
 }
 
@@ -184,6 +161,9 @@ pub fn inspect_transaction_summary(summary: &TransactionSummary) -> TransactionI
             hex: summary.program_id_hex.clone(),
             base58: program_id_base58,
         });
+    }
+    if let Some(account) = &summary.program_account_id {
+        program_rows.push(inspection_text_row("program_account_id", account.clone()));
     }
     if let Some(bytecode_len) = summary.bytecode_len {
         program_rows.push(TransactionInspectionRow {
@@ -248,6 +228,13 @@ pub fn inspect_transaction_summary(summary: &TransactionSummary) -> TransactionI
         });
     }
 
+    if let Some(bytes) = &summary.message_bytes {
+        sections.push(TransactionInspectionSection {
+            title: "Root message".to_owned(),
+            rows: vec![inspection_text_row("message_hex", hex::encode(bytes))],
+        });
+    }
+
     let mut validation_rows = Vec::new();
     if let Some(valid) = summary.raw_signature_valid {
         validation_rows.push(inspection_validity_row("raw_signature_valid", valid));
@@ -301,6 +288,8 @@ impl<'a> LezTransactionDecodeAdapter<'a> {
             hash: self.summary.hash.clone(),
             kind: self.summary.kind.clone(),
             program_id_hex: self.summary.program_id_hex.clone(),
+            program_account_id: self.summary.program_account_id.clone(),
+            message_bytes: self.summary.message_bytes.clone(),
             account_ids: self.summary.account_ids.clone(),
             nonces: self.summary.nonces.clone(),
             instruction_data: self.summary.instruction_data.clone(),
@@ -340,8 +329,8 @@ pub fn trace_transaction_summary_with_idl(
 ) -> Result<TransactionTraceReport> {
     let inspection = inspect_transaction_summary(summary);
     let (decoded_instruction, decode_error) = if summary.kind == "Public"
-        && !summary.instruction_data.is_empty()
-        && summary.program_id_hex.is_some()
+        && ((!summary.instruction_data.is_empty() && summary.program_id_hex.is_some())
+            || (summary.message_bytes.is_some() && summary.program_account_id.is_some()))
     {
         match inspect_transaction_summary_with_idl(summary, idl_json) {
             Ok(idl_report) => (idl_report.decoded_instruction, None),
@@ -367,10 +356,17 @@ fn build_transaction_trace_report(
     used_idl: bool,
     decode_error: Option<String>,
 ) -> TransactionTraceReport {
-    let program_id_base58 = summary
-        .program_id_hex
-        .as_deref()
-        .and_then(program_id_base58_from_hex);
+    // Link to the program account itself. Its deployed image can change.
+    let program_refs = trace_refs(
+        summary.program_id_hex.clone(),
+        summary
+            .program_id_hex
+            .as_deref()
+            .and_then(program_id_base58_from_hex),
+        summary.program_account_id.clone(),
+        None,
+        None,
+    );
     let mut capabilities = vec![
         "ordered best-effort timeline from sequencer transaction summary fields".to_owned(),
         "includes reproducible human inspection artifact for every trace".to_owned(),
@@ -470,13 +466,7 @@ fn build_transaction_trace_report(
                 Some("observed"),
                 None,
                 details,
-                trace_refs(
-                    summary.program_id_hex.clone(),
-                    program_id_base58.clone(),
-                    None,
-                    None,
-                    None,
-                ),
+                program_refs.clone(),
             );
         }
         "Public" => {
@@ -486,10 +476,17 @@ fn build_transaction_trace_report(
             }
             details.push(format!("accounts {}", summary.account_ids.len()));
             details.push(format!("nonces {}", summary.nonces.len()));
-            details.push(format!(
-                "instruction words {}",
-                summary.instruction_data.len()
-            ));
+            if let Some(account) = &summary.program_account_id {
+                details.push(format!("program account {account}"));
+            }
+            if let Some(message) = &summary.message_bytes {
+                details.push(format!("root message 0x{}", hex::encode(message)));
+            } else {
+                details.push(format!(
+                    "instruction words {}",
+                    summary.instruction_data.len()
+                ));
+            }
             push_trace_step(
                 &mut steps,
                 "program",
@@ -497,13 +494,7 @@ fn build_transaction_trace_report(
                 Some("observed"),
                 None,
                 details,
-                trace_refs(
-                    summary.program_id_hex.clone(),
-                    program_id_base58.clone(),
-                    None,
-                    None,
-                    None,
-                ),
+                program_refs.clone(),
             );
         }
         other => {
@@ -513,9 +504,7 @@ fn build_transaction_trace_report(
                 "transaction payload not expanded",
                 Some("limited"),
                 None,
-                vec![format!(
-                    "{other} summary has no program/account/instruction fields"
-                )],
+                vec![format!("{other} execution details are not available")],
                 None,
             );
         }
@@ -571,13 +560,7 @@ fn build_transaction_trace_report(
                 "raw instruction timeline preserved".to_owned(),
                 error.clone(),
             ],
-            trace_refs(
-                summary.program_id_hex.clone(),
-                program_id_base58.clone(),
-                None,
-                None,
-                None,
-            ),
+            program_refs.clone(),
         );
     }
 
@@ -595,20 +578,18 @@ fn build_transaction_trace_report(
                 decoded_instruction.remaining_words.len()
             ));
         }
+        let partial = decoded_instruction.decode_error.is_some();
+        if let Some(error) = &decoded_instruction.decode_error {
+            details.push(error.clone());
+        }
         push_trace_step(
             &mut steps,
             "decode",
             "IDL instruction decode",
-            Some("decoded"),
-            None,
+            Some(if partial { "partial" } else { "decoded" }),
+            partial.then_some("warning"),
             details,
-            trace_refs(
-                Some(decoded_instruction.program_id.clone()),
-                program_id_base58.clone(),
-                None,
-                None,
-                None,
-            ),
+            program_refs,
         );
 
         for field in &decoded_instruction.accounts {
@@ -764,46 +745,6 @@ fn instruction_word_row(index: usize, word: u32) -> TransactionInspectionRow {
     }
 }
 
-fn public_message_prehash(message: &PublicMessage) -> Result<[u8; 32]> {
-    const PREFIX: &[u8; 32] = b"/LEE/v0.3/Message/Public/\x00\x00\x00\x00\x00\x00\x00";
-
-    let message_bytes = borsh::to_vec(message).context("failed to serialize public message")?;
-    let mut bytes = Vec::with_capacity(PREFIX.len() + message_bytes.len());
-    bytes.extend_from_slice(PREFIX);
-    bytes.extend_from_slice(&message_bytes);
-
-    Ok(Sha256::digest(bytes).into())
-}
-
-fn prehash_witness_set_is_valid(
-    witness_set: &lee::public_transaction::WitnessSet,
-    message_hash: &[u8; 32],
-) -> bool {
-    witness_set
-        .signatures_and_public_keys()
-        .iter()
-        .all(|(signature, public_key)| {
-            prehash_signature_is_valid(signature, public_key, message_hash)
-        })
-}
-
-fn prehash_signature_is_valid(
-    signature: &lee::Signature,
-    public_key: &PublicKey,
-    message_hash: &[u8; 32],
-) -> bool {
-    let Ok(verifying_key) = k256::schnorr::VerifyingKey::from_bytes(public_key.value()) else {
-        return false;
-    };
-    let Ok(signature) = k256::schnorr::Signature::try_from(signature.value.as_slice()) else {
-        return false;
-    };
-
-    verifying_key
-        .verify_prehash(message_hash, &signature)
-        .is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,6 +752,8 @@ mod tests {
     fn public_summary() -> TransactionSummary {
         TransactionSummary {
             hash: "abcd1234".to_owned(),
+            program_account_id: None,
+            message_bytes: None,
             kind: "Public".to_owned(),
             program_id_hex: Some(
                 "0100000002000000030000000400000005000000060000000700000008000000".to_owned(),
@@ -994,9 +937,32 @@ mod tests {
     }
 
     #[test]
+    fn actor_trace_links_the_program_account_and_reports_trailing_bytes() -> Result<()> {
+        let summary = summarize_transaction(&crate::lez::test_public_transaction());
+        let idl = r#"{"instructions":[{"name":"ignored"},{"name":"set","args":[{"name":"amount","type":"u8"}]}]}"#;
+        let report = trace_transaction_summary_with_idl(&summary, idl)?;
+        let step = report
+            .steps
+            .iter()
+            .find(|step| step.label == "IDL instruction decode")
+            .ok_or_else(|| anyhow::anyhow!("missing decode step"))?;
+        anyhow::ensure!(step.status.as_deref() == Some("partial"));
+        anyhow::ensure!(step.severity.as_deref() == Some("warning"));
+        let refs = step
+            .refs
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing trace links"))?;
+        anyhow::ensure!(refs.program_id_hex.is_none() && refs.program_id_base58.is_none());
+        anyhow::ensure!(refs.account_id == summary.program_account_id);
+        Ok(())
+    }
+
+    #[test]
     fn trace_transaction_summary_builds_program_deployment_step() {
         let summary = TransactionSummary {
             hash: "deploy1234".to_owned(),
+            program_account_id: None,
+            message_bytes: None,
             kind: "ProgramDeployment".to_owned(),
             program_id_hex: Some(
                 "0100000002000000030000000400000005000000060000000700000008000000".to_owned(),

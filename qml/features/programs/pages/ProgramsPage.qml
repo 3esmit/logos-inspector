@@ -380,6 +380,24 @@ ColumnLayout {
         id: binaryForm
 
         ColumnLayout {
+            id: deploymentForm
+
+            readonly property var deployment: {
+                const header = deployHeader.text.trim()
+                const payer = deployPayer.text.trim()
+                const segments = deploySegments.text.split(/[,\s]+/).filter(value => value.length > 0)
+                if (!header && !segments.length && !payer && !deployImmutable.checked) {
+                    return null
+                }
+                const value = { header: header, segments: segments, immutable: deployImmutable.checked }
+                if (payer) {
+                    value.payer = payer
+                }
+                return value
+            }
+            readonly property bool complete: !deployment || (deployment.header.length > 0 && deployment.segments.length > 0)
+            readonly property bool ready: !root.model.shell.busy && programPath.text.trim().length > 0
+                && root.model.walletProfileConfigured() && deploymentForm.complete
             spacing: 12
 
             FileDialog {
@@ -415,6 +433,7 @@ ColumnLayout {
 
                     TextField {
                         id: programPath
+                        objectName: "programBinaryPath"
 
                         color: root.theme.text
                         placeholderText: qsTr("program.bin")
@@ -448,6 +467,47 @@ ColumnLayout {
                 }
             }
 
+            GridLayout {
+                columns: root.width < 760 ? 1 : 2
+                columnSpacing: root.theme.gapSmall
+                rowSpacing: root.theme.gapSmall
+                Layout.fillWidth: true
+
+                FieldRow {
+                    id: deployHeader
+                    objectName: "programDeployHeader"
+                    theme: root.theme
+                    label: qsTr("Program header account")
+                    placeholderText: qsTr("Public/<header ID>")
+                }
+
+                FieldRow {
+                    id: deployPayer
+                    objectName: "programDeployPayer"
+                    theme: root.theme
+                    label: qsTr("Fee payer (optional)")
+                    placeholderText: qsTr("Public/<payer ID>")
+                }
+            }
+
+            TextAreaField {
+                id: deploySegments
+                objectName: "programDeploySegments"
+                theme: root.theme
+                label: qsTr("Segment accounts in order")
+                placeholderText: qsTr("One public account per line or separated by commas")
+                rows: 3
+            }
+
+            CheckBox {
+                id: deployImmutable
+                objectName: "programDeployImmutable"
+                text: qsTr("Make program immutable")
+                palette.text: root.theme.text
+                palette.windowText: root.theme.text
+                Layout.fillWidth: true
+            }
+
             RowLayout {
                 spacing: root.theme.gapSmall
                 Layout.fillWidth: true
@@ -463,10 +523,15 @@ ColumnLayout {
 
                 ActionButton {
                     theme: root.theme
+                    objectName: "programDeployButton"
                     text: qsTr("Deploy")
-                    enabled: !root.model.shell.busy && programPath.text.trim().length > 0 && root.model.walletProfileConfigured()
+                    enabled: deploymentForm.ready
                     Layout.preferredWidth: 124
-                    onClicked: deployProgramConfirm.open()
+                    onClicked: {
+                        deployProgramConfirm.path = programPath.text.trim()
+                        deployProgramConfirm.deployment = deploymentForm.deployment
+                        deployProgramConfirm.open()
+                    }
                 }
 
                 ActionButton {
@@ -484,23 +549,39 @@ ColumnLayout {
 
             StatusMessage {
                 theme: root.theme
-                tone: root.model.walletProfileConfigured() ? "info" : "warning"
-                title: root.model.walletProfileConfigured() ? qsTr("Deploy ready") : qsTr("Local wallet required")
+                tone: root.model.walletProfileConfigured() && deploymentForm.complete ? "info" : "warning"
+                title: root.model.walletProfileConfigured() ? qsTr("Program loader") : qsTr("Local wallet required")
                 message: root.model.walletProfileConfigured()
-                    ? qsTr("Deployment uses the configured local wallet and writes through wallet deploy-program.")
+                    ? qsTr("Inspect the binary for its segment count. Enter a header and distinct segment accounts for LEZ. Leave all deployment options blank only for legacy wallets.")
                     : qsTr("Configure wallet binary and wallet home before deploying program binaries.")
                 Layout.fillWidth: true
             }
 
             ConfirmActionPopup {
                 id: deployProgramConfirm
+                objectName: "programDeployConfirmation"
+                property string path: ""
+                property var deployment: null
 
                 theme: root.theme
                 title: qsTr("Deploy program")
-                message: qsTr("This runs the configured local wallet deploy-program command for %1.").arg(root.shortPath(programPath.text))
+                message: {
+                    const config = deployProgramConfirm.deployment
+                    if (!config) {
+                        return qsTr("Use the legacy wallet deploy-program command for %1?").arg(deployProgramConfirm.path)
+                    }
+                    return [
+                        qsTr("Run wallet program-loader deploy for %1?").arg(deployProgramConfirm.path),
+                        qsTr("Header: %1").arg(config.header),
+                        qsTr("Segments in order: %1").arg(config.segments.join(", ")),
+                        ProgramResultPresentation.deploymentFeeText(config),
+                        qsTr("If deployment stops early, completed uploads still cost fees. Check the header and segments before retrying."),
+                        config.immutable ? qsTr("Immutable. The program cannot be upgraded.") : qsTr("Upgradeable")
+                    ].join("\n")
+                }
                 confirmText: qsTr("Deploy")
-                confirmEnabled: !root.model.shell.busy && programPath.text.trim().length > 0 && root.model.walletProfileConfigured()
-                onAccepted: root.model.deployProgramBinary(programPath.text)
+                confirmEnabled: deploymentForm.ready
+                onAccepted: root.model.deployProgramBinary(deployProgramConfirm.path, deployProgramConfirm.deployment)
             }
         }
     }

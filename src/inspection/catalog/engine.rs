@@ -22,6 +22,7 @@ use super::{
 use crate::blockchain::channel_operations::{
     ChannelOperationDecodeError, DecodedChannelOperation, DecodedChannelOperationKind,
     InscriptionClassification, decode_block_channel_operations, decode_channel_operation,
+    mantle_transaction_hash,
 };
 use crate::inspection::zones::{
     CatalogCoverageStatus, CoveragePrefixStatus, L1ChannelSummary, L1FinalityState, NetworkScope,
@@ -1720,7 +1721,7 @@ struct ChannelObservation {
 enum ChannelObservationKind {
     Configuration {
         keys: Vec<String>,
-        withdraw_threshold: String,
+        withdraw_threshold: Option<String>,
     },
     Inscription {
         evidence_kind: ZoneEvidenceKind,
@@ -1790,10 +1791,10 @@ pub fn extract_catalog_evidence_payload(
         let Some(mantle_tx) = transaction.get("mantle_tx") else {
             continue;
         };
-        let Some(candidate_hash) = mantle_tx.get("hash").and_then(Value::as_str) else {
+        let Some(candidate_hash) = mantle_transaction_hash(mantle_tx) else {
             continue;
         };
-        if canonical_hex(candidate_hash, "transaction hash")? != transaction_hash {
+        if canonical_hex(&candidate_hash, "transaction hash")? != transaction_hash {
             continue;
         }
         if matching_transaction.replace(mantle_tx).is_some() {
@@ -2064,7 +2065,7 @@ fn ingest_observation(
                     .and_then(|committee| committee.active_member.clone())
                     .filter(|active| keys.contains(active));
                 record.l1_channel.key_count = Some(key_count);
-                record.l1_channel.withdraw_threshold = Some(withdraw_threshold);
+                record.l1_channel.withdraw_threshold = withdraw_threshold;
                 record.sequencer_committee = Some(SequencerCommitteeSummary {
                     members: keys,
                     active_member,

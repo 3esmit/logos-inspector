@@ -1,4 +1,5 @@
 import QtQml
+import "../programs/ProgramOperationDetails.js" as ProgramOperationDetails
 
 QtObject {
     id: root
@@ -646,7 +647,8 @@ QtObject {
         const normalizedId = String(transactionId || "").trim()
         const requestedSourceId = String(sourceId || "").trim()
         const inputContext = input.context || null
-        const words = normalizedSubmittedInstructionWords(input.instructionWords)
+        const payload = ProgramOperationDetails.receiptPayload(input.instructionWords,
+            input.messageHex, input.programAccountId)
         const accountIds = normalizedSubmittedAccountIds(input.accountIds)
         if (String(input.txHash || "") !== normalizedId
                 || String(input.mode || "") !== "private"
@@ -658,10 +660,10 @@ QtObject {
                 || String(input.idlKey || "").length === 0
                 || String(input.idlJson || "").length === 0
                 || String(input.programIdHex || "").length === 0
-                || words.length === 0 || accountIds === null) {
+                || !payload || accountIds === null) {
             return null
         }
-        return frozenValue({
+        return frozenValue(Object.assign({
             txHash: normalizedId,
             mode: "private",
             target: input.target,
@@ -669,10 +671,9 @@ QtObject {
             idlKey: String(input.idlKey),
             idlJson: String(input.idlJson),
             programIdHex: String(input.programIdHex).toLowerCase(),
-            instructionWords: words,
             accountIds: accountIds,
             privateSyncPending: input.privateSyncPending === true
-        })
+        }, payload))
     }
 
     function submittedReceiptTraceInputForDetail(transactionId, sourceId,
@@ -739,8 +740,9 @@ QtObject {
         l2SubmittedTransactionLocalDecode = null
         l2SubmittedTransactionLocalDecodeWarning = ""
         l2SubmittedTransactionLocalDecodeError = ""
-        return appModel.decodeInstructionAsync(input.programIdHex,
-            input.instructionWords, input.idlJson, input.accountIds,
+        const data = input.messageHex ? { messageHex: input.messageHex } : input.instructionWords
+        return appModel.decodeInstructionAsync(input.programAccountId || input.programIdHex,
+            data, input.idlJson, input.accountIds,
             function (response) {
                 if (ticket !== l2SubmittedTransactionLocalDecodeRequestRevision) {
                     return
@@ -777,22 +779,6 @@ QtObject {
         })
     }
 
-    function normalizedSubmittedInstructionWords(value) {
-        if (!Array.isArray(value) || value.length === 0) {
-            return []
-        }
-        const words = []
-        for (let index = 0; index < value.length; ++index) {
-            const word = Number(value[index])
-            if (!Number.isFinite(word) || word < 0 || word > 4294967295
-                    || Math.floor(word) !== word) {
-                return []
-            }
-            words.push(word)
-        }
-        return words
-    }
-
     function normalizedSubmittedAccountIds(value) {
         if (!Array.isArray(value)) {
             return null
@@ -817,7 +803,7 @@ QtObject {
         const model = appModel
         const transaction = l2TransactionDetail && l2TransactionDetail.transaction
             ? l2TransactionDetail.transaction : null
-        const programId = String(transaction && transaction.program_id_hex || "").trim()
+        const programId = String(transaction && (transaction.program_account_id || transaction.program_id_hex) || "").trim()
         if (!model || !programId.length || typeof model.idlEntriesForProgram !== "function") {
             return ""
         }

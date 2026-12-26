@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,12 +27,15 @@ class FlakeInputTests(unittest.TestCase):
     def flake(self, inputs: str) -> str:
         return '{ description = "fixture"; inputs = { ' + inputs + ' }; outputs = _: {}; }'
 
+    def flake_input(self, text: str, name: str) -> tuple[str, str] | None:
+        return pins.flake_input(pins.flake_inputs(text), name)
+
     def test_own_literal_pin_with_comments_and_follows(self) -> None:
         text = self.flake(
             'wanted = { # comment\n inputs.builder.follows = "builder"; '
             f'/* URL follows */ url = "{self.url}"; }};'
         )
-        self.assertEqual(pins.flake_input(text, "wanted"), ("owner/repo", self.pin))
+        self.assertEqual(self.flake_input(text, "wanted"), ("owner/repo", self.pin))
 
     def test_missing_or_unsupported_url_cannot_borrow_next_input(self) -> None:
         for body in [
@@ -43,7 +47,7 @@ class FlakeInputTests(unittest.TestCase):
         ]:
             with self.subTest(body=body):
                 text = self.flake(f'wanted = {{ {body} }}; next = {{ url = "{self.url}"; }};')
-                self.assertIsNone(pins.flake_input(text, "wanted"))
+                self.assertIsNone(self.flake_input(text, "wanted"))
 
     def test_exact_input_name_and_scope(self) -> None:
         for declarations in [
@@ -54,7 +58,7 @@ class FlakeInputTests(unittest.TestCase):
             f'/* wanted = {{ url = "{self.url}"; }}; */',
         ]:
             with self.subTest(declarations=declarations):
-                self.assertIsNone(pins.flake_input(self.flake(declarations), "wanted"))
+                self.assertIsNone(self.flake_input(self.flake(declarations), "wanted"))
 
     def test_nested_url_is_not_the_inputs_url(self) -> None:
         for body in [
@@ -62,18 +66,18 @@ class FlakeInputTests(unittest.TestCase):
             f'inputs.child.url = "{self.url}";',
         ]:
             with self.subTest(body=body):
-                self.assertIsNone(pins.flake_input(self.flake(f'wanted = {{ {body} }};'), "wanted"))
+                self.assertIsNone(self.flake_input(self.flake(f'wanted = {{ {body} }};'), "wanted"))
 
     def test_direct_url_wins_over_nested_url(self) -> None:
         text = self.flake(
             'wanted = { inputs.child = { url = "github:wrong/repo?rev=' + ('b' * 40) + '"; }; '
             f'url = "{self.url}"; }};'
         )
-        self.assertEqual(pins.flake_input(text, "wanted"), ("owner/repo", self.pin))
+        self.assertEqual(self.flake_input(text, "wanted"), ("owner/repo", self.pin))
 
     def test_dotted_literal_url(self) -> None:
         self.assertEqual(
-            pins.flake_input(self.flake(f'wanted.url = "{self.url}";'), "wanted"),
+            self.flake_input(self.flake(f'wanted.url = "{self.url}";'), "wanted"),
             ("owner/repo", self.pin),
         )
 
@@ -82,7 +86,7 @@ class FlakeInputTests(unittest.TestCase):
             'note = "braces { }; and # are not syntax; \\"quoted\\""; '
             f'"wanted" = {{ "url" = "{self.url}"; flake = false; }};'
         )
-        self.assertEqual(pins.flake_input(text, "wanted"), ("owner/repo", self.pin))
+        self.assertEqual(self.flake_input(text, "wanted"), ("owner/repo", self.pin))
 
     def test_truncated_input_sets_fail_closed(self) -> None:
         for text in [
@@ -92,11 +96,11 @@ class FlakeInputTests(unittest.TestCase):
             '{ inputs = { wanted = { url = "' + self.url + '";',
         ]:
             with self.subTest(text=text):
-                self.assertIsNone(pins.flake_input(text, "wanted"))
+                self.assertIsNone(self.flake_input(text, "wanted"))
 
     def test_inputs_expression_cannot_override_a_literal_set(self) -> None:
         text = '{ inputs = { wanted.url = "' + self.url + '"; } // { wanted.url = "wrong"; }; }'
-        self.assertIsNone(pins.flake_input(text, "wanted"))
+        self.assertIsNone(self.flake_input(text, "wanted"))
 
     def test_computed_or_ambiguous_inputs_fail_closed(self) -> None:
         for declarations in [
@@ -107,17 +111,77 @@ class FlakeInputTests(unittest.TestCase):
             'wanted = { url = "github:${owner}/repo?rev=' + self.pin + '"; };',
         ]:
             with self.subTest(declarations=declarations):
-                self.assertIsNone(pins.flake_input(self.flake(declarations), "wanted"))
+                self.assertIsNone(self.flake_input(self.flake(declarations), "wanted"))
 
     def test_does_not_read_input_outside_inputs(self) -> None:
         text = '{ unrelated = { wanted = { url = "' + self.url + '"; }; }; inputs = {}; }'
-        self.assertIsNone(pins.flake_input(text, "wanted"))
+        self.assertIsNone(self.flake_input(text, "wanted"))
 
-    def test_all_current_policy_inputs_are_detected(self) -> None:
-        text = (Path(__file__).resolve().parents[1] / "flake.nix").read_text(encoding="utf-8")
-        for name, expected in {**pins.FORK_INPUTS, **pins.BUNDLER_INPUTS}.items():
-            with self.subTest(name=name):
-                self.assertEqual(pins.flake_input(text, name), expected)
+
+class ReleaseInputPolicyTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+
+    def test_current_flake_and_lock_match_policy(self) -> None:
+        errors: list[str] = []
+        pins.check_declared_flake_inputs(
+            (self.root / "flake.nix").read_text(encoding="utf-8"), errors
+        )
+        pins.check_locked_flake_inputs(
+            (self.root / "flake.lock").read_text(encoding="utf-8"), errors
+        )
+        self.assertEqual(errors, [])
+
+    def test_flake_rejects_fork_and_wrong_follows(self) -> None:
+        flake = (self.root / "flake.nix").read_text(encoding="utf-8")
+        flake = flake.replace(
+            "github:logos-co/logos-module-builder?", "github:3esmit/logos-module-builder?"
+        )
+        flake = flake.replace(
+            'blockchain_module.follows = "blockchain_module"',
+            'blockchain_module.follows = "storage_module"',
+        )
+        errors: list[str] = []
+        pins.check_declared_flake_inputs(flake, errors)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(
+            any(e.startswith("flake input logos-module-builder must be github:logos-co/") for e in errors)
+        )
+        self.assertTrue(
+            any(e.startswith("flake input lez_core.blockchain_module must follow blockchain_module") for e in errors)
+        )
+
+    def test_pins_require_flakes_from_github(self) -> None:
+        flake = (self.root / "flake.nix").read_text(encoding="utf-8")
+        flake = flake.replace("inputs = {", "inputs = { logos-protocol.flake = false;", 1)
+        lock = json.loads((self.root / "flake.lock").read_text(encoding="utf-8"))
+        nodes = lock["nodes"]
+        protocol = nodes[nodes[lock["root"]]["inputs"]["logos-protocol"]]
+        protocol["locked"]["host"] = "github.example.com"
+        protocol["flake"] = False
+        errors: list[str] = []
+        pins.check_declared_flake_inputs(flake, errors)
+        pins.check_locked_flake_inputs(json.dumps(lock), errors)
+        self.assertIn("flake input logos-protocol must be a flake", errors)
+        self.assertIn("flake lock logos-protocol must be a flake", errors)
+        self.assertIn("flake lock logos-protocol.locked must use github.com", errors)
+
+    def test_lock_rejects_fork_revision_drift_and_unshared_dependency(self) -> None:
+        lock = json.loads((self.root / "flake.lock").read_text(encoding="utf-8"))
+        nodes = lock["nodes"]
+        root_inputs = nodes[lock["root"]]["inputs"]
+        nodes[root_inputs["storage_module"]]["locked"]["rev"] = "f" * 40
+        nodes[root_inputs["logos-protocol"]]["original"]["owner"] = "3esmit"
+        lez_inputs = nodes[root_inputs["lez_core"]]["inputs"]
+        lez_inputs["blockchain_module"] = root_inputs["blockchain_module"]
+
+        errors: list[str] = []
+        pins.check_locked_flake_inputs(json.dumps(lock), errors)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertTrue(any("flake lock storage_module.locked must identify" in e for e in errors))
+        self.assertTrue(any("flake lock logos-protocol.original must identify" in e for e in errors))
+        self.assertTrue(
+            any(e.startswith("flake lock lez_core.blockchain_module must follow blockchain_module") for e in errors)
+        )
 
 
 class ActionPinTests(unittest.TestCase):
